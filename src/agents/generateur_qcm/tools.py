@@ -60,6 +60,30 @@ REGEX_QUESTION_ADMIN = re.compile(
     re.IGNORECASE,
 )
 
+# Questions qui demandent juste de reconnaître un nom d'outil / de logiciel :
+# trop faciles (on devine par élimination), on veut tester la compréhension des notions.
+REGEX_QUESTION_OUTIL = re.compile(
+    r"\bquel(le)?s?\s+(outil|logiciel|bibliothèque|librairie|package|module|langage|framework)",
+    re.IGNORECASE,
+)
+
+# Un objet JSON "plat" (sans accolades imbriquées) : sert à récupérer les questions
+# une par une quand la liste complète est mal formée ou tronquée.
+REGEX_OBJET_JSON = re.compile(r"\{[^{}]*\}", re.DOTALL)
+
+# Lettre de réponse en début de texte : "B", "B)", "B. texte", "b - texte"
+REGEX_LETTRE_DEBUT = re.compile(r"^\s*([A-D])(?![A-Za-z])", re.IGNORECASE)
+
+# Réponses de l'étudiant numérotées : "1-B", "1 : b", "2) C", "3=A", "Q1 B"
+REGEX_REPONSE_NUMEROTEE = re.compile(r"(?:Q\s*)?(\d{1,2})\s*[-:).=/]?\s*([A-D])(?![A-Za-z])", re.IGNORECASE)
+# Réponses non numérotées : lettres isolées dans l'ordre ("B C A", "b,c,a")
+REGEX_LETTRE_ISOLEE = re.compile(r"(?<![A-Za-zÀ-ÿ'])([A-D])(?![A-Za-zÀ-ÿ'])", re.IGNORECASE)
+
+# Demande d'un NOUVEAU quiz (et non réponses au quiz en cours)
+REGEX_NOUVEAU_QUIZ = re.compile(
+    r"g[ée]n[èe]re|cr[ée]e|nouveau|autre|questions?|qcm|quiz|interroge", re.IGNORECASE
+)
+
 
 # --------------------------------------------------------------------------- #
 # 0. Sélection du contenu de cours (avant l'appel au SLM)
@@ -202,17 +226,52 @@ def parse_quiz_output(llm_text: str) -> list[dict[str, Any]]:
     if not match:
         return []
 
-    # 2. Convertir le texte en objets Python (JSON mal formé -> rien)
+    # 2. Convertir le texte en objets Python
     try:
         data = json.loads(match.group(0))
+        # Toujours travailler sur une liste (le SLM peut renvoyer une seule question)
+        questions = data if isinstance(data, list) else [data]
     except json.JSONDecodeError:
-        return []
+        # Liste mal formée ou tronquée : on récupère les questions une par une
+        questions = []
+        for objet in REGEX_OBJET_JSON.findall(match.group(0)):
+            try:
+                questions.append(json.loads(objet))
+            except json.JSONDecodeError:
+                continue
 
-    # 3. Toujours travailler sur une liste (le SLM peut renvoyer une seule question)
-    questions = data if isinstance(data, list) else [data]
+    # 3. Corriger les petits écarts du SLM sur 'correct' ("B) ...", texte de l'option)
+    questions = [normalize_correct_letter(q) for q in questions]
 
-    # 4. Ne garder que les questions conformes au schéma et portant sur le contenu du cours
-    return [q for q in questions if validate_quiz_structure(q) and is_about_course_content(q)]
+    # 4. Ne garder que les questions conformes et portant sur les notions du cours
+    return [
+        q for q in questions
+        if validate_quiz_structure(q) and is_about_course_content(q) and not is_tool_name_question(q)
+    ]
+
+
+def normalize_correct_letter(quiz: Any) -> Any:
+    """Ramène 'correct' à une lettre A-D quand le SLM a écrit 'B)', 'b. texte' ou le texte de l'option."""
+    if not isinstance(quiz, dict) or not isinstance(quiz.get("correct"), str):
+        return quiz
+    correct = quiz["correct"].strip()
+    options = quiz.get("options")
+
+    # Le texte exact d'une option -> sa lettre
+    if isinstance(options, list):
+        for lettre, option in zip(LETTRES, options):
+            if isinstance(option, str) and correct.lower() == option.strip().lower():
+                return {**quiz, "correct": lettre}
+
+    match = REGEX_LETTRE_DEBUT.match(correct)
+    if match:
+        return {**quiz, "correct": match.group(1).upper()}
+    return quiz
+
+
+def is_tool_name_question(quiz: dict[str, Any]) -> bool:
+    """True si la question demande seulement de reconnaître un nom d'outil ('Quel outil permet...')."""
+    return bool(REGEX_QUESTION_OUTIL.search(quiz["question"]))
 
 
 # --------------------------------------------------------------------------- #
@@ -262,18 +321,67 @@ def score_quiz_submission(
     }
 
 def format_quiz_for_student(quiz: list[dict[str, Any]]) -> str:
-    """Met en forme les questions validées pour l'étudiant, avec le corrigé à la fin."""
+    """Met en forme les questions validées pour l'étudiant, SANS le corrigé.
+
+    Le corrigé est conservé dans l'état et n'est donné qu'après les réponses.
+    """
     lignes = []
     for i, q in enumerate(quiz, start=1):
         lignes.append(f"**Question {i}.** {q['question']}")
+        lignes.append("")
         for lettre, option in zip(LETTRES, q["options"]):
-            lignes.append(f"  {lettre}. {option}")
+            lignes.append(f"- {lettre}. {option}")
         lignes.append("")
 
-    # Corrigé séparé pour que l'étudiant puisse chercher d'abord
-    lignes.append("**Corrigé :** " + ", ".join(
-        f"{i}-{q['correct'].strip().upper()}" for i, q in enumerate(quiz, start=1)
-    ))
+    exemple = ", ".join(f"{i}-{LETTRES[(i - 1) % len(LETTRES)]}" for i in range(1, len(quiz) + 1))
+    lignes.append(f"**À toi de jouer !** Réponds sous la forme : `{exemple}`")
+    return "\n".join(lignes)
+
+
+def is_new_quiz_request(query: str) -> bool:
+    """True si l'étudiant demande un nouveau quiz plutôt que de répondre au quiz en cours."""
+    return bool(REGEX_NOUVEAU_QUIZ.search(query))
+
+
+def parse_user_answers(text: str, nb_questions: int) -> dict[int, str]:
+    """Lit les réponses de l'étudiant : '1-B, 2-C, 3-A' ou simplement 'B C A'.
+
+    Returns:
+        {numéro de question: lettre}, vide si le texte ne ressemble pas à des réponses.
+    """
+    # Forme numérotée : on ne garde que les numéros qui existent dans le quiz
+    numerotees = {
+        int(num): lettre.upper()
+        for num, lettre in REGEX_REPONSE_NUMEROTEE.findall(text)
+        if 1 <= int(num) <= nb_questions
+    }
+    if numerotees:
+        return numerotees
+
+    # Forme courte : autant de lettres isolées que de questions, dans l'ordre
+    lettres = [lettre.upper() for lettre in REGEX_LETTRE_ISOLEE.findall(text)]
+    if len(lettres) == nb_questions:
+        return {i: lettre for i, lettre in enumerate(lettres, start=1)}
+    return {}
+
+
+def format_correction(quiz: list[dict[str, Any]], user_answers: dict[int, str]) -> str:
+    """Corrige le quiz : score, note sur 20 et bonne réponse pour chaque question."""
+    solution_key = {i: q["correct"].strip().upper() for i, q in enumerate(quiz, start=1)}
+    resultat = score_quiz_submission(user_answers, solution_key)
+
+    score = f"**Score : {resultat['score']}/{resultat['total']}** (note : {resultat['note_sur_20']}/20)"
+    lignes = [score, ""]
+    for i, q in enumerate(quiz, start=1):
+        detail = resultat["details"][i]
+        donnee = detail["donnee"] or "—"
+        bonne = f"{detail['attendue']}. {correct_answer_text(q)}"
+        if detail["correct"]:
+            lignes.append(f"- ✅ **Question {i}** : {donnee} — bonne réponse ({bonne})")
+        else:
+            lignes.append(f"- ❌ **Question {i}** : tu as répondu {donnee}, la bonne réponse était {bonne}")
+    lignes.append("")
+    lignes.append("Demande un nouveau QCM pour continuer à t'entraîner.")
     return "\n".join(lignes)
 
 # --------------------------------------------------------------------------- #

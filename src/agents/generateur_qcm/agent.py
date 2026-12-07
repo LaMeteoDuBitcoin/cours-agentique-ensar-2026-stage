@@ -25,12 +25,20 @@ from src.core.state import AgentState
 from .tools import (
     NB_QUESTIONS_MAX,
     extract_code_ue,
+    format_correction,
     format_domain_response,
     format_quiz_for_student,
+    is_new_quiz_request,
     parse_quiz_output,
+    parse_user_answers,
     process_domain_logic,
     select_course_content,
 )
+
+# Clé de context_data où est gardé le quiz en attente de réponses (avec son corrigé)
+CLE_QUIZ_EN_COURS = "quiz_gen_quiz_en_cours"
+# Nombre d'appels au SLM si sa sortie n'est pas un QCM valide
+NB_TENTATIVES = 2
 
 # Nombre max d'extraits envoyés au SLM 3B (au-delà, il perd le fil)
 MAX_EXTRAITS = 3
@@ -54,7 +62,9 @@ class CustomAgentPlugin(BaseAgentPlugin):
             "Générateur de QCM, quiz et questions d'entraînement. À choisir dès que "
             "l'étudiant demande de GÉNÉRER, créer ou poser des questions, un quiz, un QCM "
             "ou un test de révision sur une UE (ex : 'Génère 3 questions sur SD_106', "
-            "'Interroge-moi sur QSE_212'). Les questions portent sur les notions du cours."
+            "'Interroge-moi sur QSE_212'). Les questions portent sur les notions du cours. "
+            "À choisir AUSSI quand l'étudiant envoie ses réponses au QCM précédent "
+            "(ex : '1-B, 2-C, 3-A' ou 'B C A') : l'agent corrige et donne le score."
         )
 
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
@@ -67,7 +77,7 @@ class CustomAgentPlugin(BaseAgentPlugin):
             base_url=ollama_url,
             model=model_name,
             temperature=0.3,
-            num_predict=TOKENS_PAR_QUESTION * NB_QUESTIONS_MAX + 100,
+            num_predict=TOKENS_PAR_QUESTION * (NB_QUESTIONS_MAX + 1) + 100,
         )
         vector_store = None
 
@@ -84,6 +94,21 @@ class CustomAgentPlugin(BaseAgentPlugin):
                 state["messages"][-1],
             )
             user_query = str(last_message.content)
+
+            # Étape 0 : l'étudiant répond-il au quiz en cours ? -> correction + score
+            # Le quiz (avec son corrigé) est gardé dans context_data entre deux échanges.
+            context = dict(state.get("context_data") or {})
+            quiz_en_cours = context.get(CLE_QUIZ_EN_COURS)
+            if quiz_en_cours and not is_new_quiz_request(user_query):
+                user_answers = parse_user_answers(user_query, len(quiz_en_cours))
+                if user_answers:
+                    context.pop(CLE_QUIZ_EN_COURS)
+                    correction = format_correction(quiz_en_cours, user_answers)
+                    return {
+                        "messages": [AIMessage(content=f"[{self.name}] {correction}")],
+                        "current_agent": self.name,
+                        "context_data": context,
+                    }
 
             # Étape 1 : RAG ciblé sur le CONTENU du cours
             # - UE citée : filtre de métadonnées sur code_ue (toutes ses sections)
@@ -121,19 +146,25 @@ class CustomAgentPlugin(BaseAgentPlugin):
 
             # Étape 3 : Génération du QCM par le SLM (sortie JSON imposée)
             nb_questions = tool_results["nb_questions"]
+            # Une question de réserve : Python en écarte parfois une (format, outil, admin)
+            nb_a_generer = nb_questions + 1
             system_prompt = (
                 f"Tu es l'agent '{self.name}', un enseignant qui rédige des QCM de révision.\n\n"
                 f"CONTENU DU COURS :\n{context_text}\n\n"
-                f"TÂCHE : rédige exactement {nb_questions} question(s) à choix multiples qui "
+                f"TÂCHE : rédige exactement {nb_a_generer} questions à choix multiples qui "
                 "vérifient que l'étudiant a COMPRIS les notions techniques de ce cours.\n\n"
                 "MÉTHODE :\n"
-                "- Repère dans le contenu les notions techniques (concepts, méthodes, outils, "
-                "modèles, normes) puis consacre chaque question à une notion différente.\n"
-                "- Demande une définition, le rôle d'un outil, une différence entre deux notions "
-                "ou l'application à un cas concret. Utilise tes connaissances de ces notions.\n"
+                "- Repère dans le contenu les CONCEPTS et MÉTHODES (modèles, principes, "
+                "techniques, normes) puis consacre chaque question à un concept différent.\n"
+                "- Demande une définition, le principe de fonctionnement, l'intérêt d'une méthode, "
+                "une différence entre deux concepts ou l'application à un cas concret. "
+                "Utilise tes connaissances de ces concepts.\n"
                 "- Les 3 mauvaises options sont plausibles et du même domaine, mais fausses.\n\n"
-                "INTERDIT : toute question sur l'organisation du cours (code, ECTS, heures, "
-                "semestre, filière, responsable, prérequis, modalités d'évaluation, bibliographie).\n\n"
+                "INTERDIT :\n"
+                "- Les questions dont la réponse est un nom d'outil, de logiciel ou de bibliothèque "
+                "(« Quel outil permet… ? »).\n"
+                "- Les questions sur l'organisation du cours (code, ECTS, heures, semestre, "
+                "filière, responsable, prérequis, modalités d'évaluation, bibliographie).\n\n"
                 "FORMAT :\n"
                 "- Exactement 4 options différentes, UNE SEULE bonne réponse.\n"
                 "- 'correct' = LETTRE de la bonne option (A = 1re, B = 2e, C = 3e, D = 4e) ; "
@@ -153,19 +184,32 @@ class CustomAgentPlugin(BaseAgentPlugin):
                 HumanMessage(content=user_query),
             ]
 
-            try:
-                response = llm.invoke(messages)
-            except Exception:
+            # Étape 4 : Python vérifie la sortie du SLM ; un SLM 3B rate parfois son JSON,
+            # on retente alors une fois avant d'abandonner.
+            quiz: list[dict[str, Any]] = []
+            slm_indisponible = False
+            for _ in range(NB_TENTATIVES):
+                try:
+                    response = llm.invoke(messages)
+                except Exception:
+                    slm_indisponible = True
+                    break
+                quiz = parse_quiz_output(str(response.content))[:nb_questions]
+                if quiz:
+                    break
+
+            if quiz:
+                # Le corrigé reste côté serveur : il sera donné après les réponses
+                context[CLE_QUIZ_EN_COURS] = quiz
+                response_text = format_quiz_for_student(quiz)
+            elif slm_indisponible:
                 # Fallback défensif en cas d'indisponibilité temporaire du SLM
                 response_text = format_domain_response(tool_results)
             else:
-                # Étape 4 : Python vérifie la sortie du SLM avant de l'envoyer à l'étudiant
-                quiz = parse_quiz_output(str(response.content))
-                if quiz:
-                    response_text = format_quiz_for_student(quiz)
-                else:
-                    response_text = "Je n'ai pas réussi à générer un QCM valide à partir du cours. Réessaie ou reformule ta demande."
-
+                response_text = (
+                    "Je n'ai pas réussi à générer un QCM valide à partir du cours. "
+                    "Réessaie ou reformule ta demande."
+                )
 
             # Préfixage obligatoire avec l'identifiant pour la traçabilité
             final_message = AIMessage(content=f"[{self.name}] {response_text}")
@@ -173,6 +217,7 @@ class CustomAgentPlugin(BaseAgentPlugin):
             return {
                 "messages": [final_message],
                 "current_agent": self.name,
+                "context_data": context,
             }
 
         return node
