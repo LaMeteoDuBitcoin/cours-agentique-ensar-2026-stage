@@ -233,4 +233,4 @@ def test_agent_rejects_malformed_context_before_rag_or_slm(store, model, context
     assert output["current_agent"] == "exam_planner"
     store.assert_not_called()
     model.return_value.invoke.assert_not_called()
-    assert output["messages"][0].content.startswith("[exam_planner]")
+    assert output["messages"][0].content.startswith("[Agent exam_planner]")

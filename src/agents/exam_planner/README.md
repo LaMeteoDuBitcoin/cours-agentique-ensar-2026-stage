@@ -481,3 +481,24 @@ variantes et la sélection entre essais de placement sont exclues de cette fusio
 Les fichiers locaux initiaux, y compris ce travail exclu, sont conservés dans
 la sauvegarde externe `avant-integration-binome-*.tar.gz`. Le bundle Git conserve
 séparément l'historique des deux branches avant fusion.
+
+
+## Exécution après un autre agent et refus locaux
+
+Le nœud recherche le dernier `HumanMessage` dans l'historique, même si d'autres
+agents ont déjà ajouté leurs réponses. Cette question est utilisée pour le
+parsing, la recherche documentaire et le message utilisateur envoyé au modèle.
+Sans question utilisateur, une clarification explicite est renvoyée.
+
+Toutes les sorties commencent par `[Agent exam_planner]`, le format reconnu
+par le crash-test pour identifier l'agent. Le rendu Rich peut masquer ce préfixe
+comme une balise ; le contenu utile suit toujours le préfixe. Une synthèse vide
+ou composée d'espaces est ignorée : la restitution déterministe des outils est
+conservée, comme lorsque le modèle est indisponible.
+
+`scope.py` filtre avant les outils et le modèle les demandes sans code UE ni
+intention de révision/évaluation, les demandes explicites de divulgation ou de
+contournement des instructions, et les attributions de notes/crédits. Une pure
+estimation de charge est signalée comme relevant d'un autre agent. Ce filtre
+local est heuristique : il ne remplace ni la validation du contrat, ni le routage
+du superviseur, et ne constitue pas un détecteur universel de requêtes hostiles.

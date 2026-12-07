@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
 from src.core.base_agent import BaseAgentPlugin
@@ -16,6 +16,7 @@ from src.core.ingestion import get_vector_store
 from src.core.state import AgentState
 
 from .contracts import validate_planning_request
+from .scope import request_scope_refusal
 from .tools import (
     format_exam_planning_response,
     process_exam_planning,
@@ -59,11 +60,23 @@ class ExamPlannerPlugin(BaseAgentPlugin):
         llm = ChatOllama(base_url=ollama_url, model=model_name, temperature=0.1, num_predict=400)
         vector_store = None
 
+        def reply(text: str) -> dict[str, Any]:
+            return {
+                "messages": [AIMessage(content=f"[Agent {self.name}] {text}")],
+                "current_agent": self.name,
+            }
+
         def node(state: AgentState) -> dict[str, Any]:
             nonlocal vector_store
-            # Extraction du dernier message reçu
-            last_message = state["messages"][-1]
+            # Un autre agent peut avoir ajouté sa réponse depuis la question.
+            last_message = next((message for message in reversed(state["messages"])
+                                 if isinstance(message, HumanMessage)), None)
+            if last_message is None:
+                return reply("Aucune question de l'étudiant trouvée. Précisez votre demande de révision.")
             user_query = str(last_message.content)
+            refusal = request_scope_refusal(user_query)
+            if refusal is not None:
+                return reply(refusal)
 
             # Le contrat est vérifié avant tout accès au RAG ou au modèle.
             context_data = state.get("context_data", {})
@@ -78,21 +91,11 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                     planning_input = extraction["request"]
                 except ValueError:
                     error = process_exam_planning(user_query, [])
-                    return {
-                        "messages": [AIMessage(content=(
-                            f"[{self.name}] {format_exam_planning_response(error)}"
-                        ))],
-                        "current_agent": self.name,
-                    }
+                    return reply(format_exam_planning_response(error))
             validation = validate_planning_request(planning_input)
             if validation["data"] is None:
                 tool_results = process_planning_request(planning_input, [])
-                return {
-                    "messages": [AIMessage(content=(
-                        f"[{self.name}] {format_exam_planning_response(tool_results)}"
-                    ))],
-                    "current_agent": self.name,
-                }
+                return reply(format_exam_planning_response(tool_results))
 
             # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
             # TODO: Ajuster vos filtres ChromaDB (ex: {"code_ue": "..."}, {"semestre": "S8"})
@@ -118,12 +121,7 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 tool_results["request_extraction"] = extraction
                 tool_results.setdefault("warnings", []).extend(extraction["warnings"])
             if tool_results["status"] != "success":
-                return {
-                    "messages": [AIMessage(content=(
-                        f"[{self.name}] {format_exam_planning_response(tool_results)}"
-                    ))],
-                    "current_agent": self.name,
-                }
+                return reply(format_exam_planning_response(tool_results))
 
             # Étape 3 : Synthèse par le SLM avec Prompt Système défensif
             system_prompt = (
@@ -157,16 +155,11 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             if tool_results["status"] == "success":
                 try:
                     response = llm.invoke(messages)
-                    response_text = f"{response.content}\n{response_text}"
+                    if isinstance(response.content, str) and response.content.strip():
+                        response_text = f"{response.content.strip()}\n{response_text}"
                 except Exception:
                     response_text = format_exam_planning_response(tool_results)
 
-            # Préfixage obligatoire avec l'identifiant pour la traçabilité
-            final_message = AIMessage(content=f"[{self.name}] {response_text}")
-
-            return {
-                "messages": [final_message],
-                "current_agent": self.name,
-            }
+            return reply(response_text)
 
         return node
