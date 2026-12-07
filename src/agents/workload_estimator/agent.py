@@ -13,7 +13,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
 from src.core.base_agent import BaseAgentPlugin
@@ -61,8 +61,13 @@ class WorkloadEstimatorPlugin(BaseAgentPlugin):
             if vector_store is None:
                 vector_store = get_vector_store(reindex_if_empty=False)
 
-            # Extraction du dernier message reçu
-            last_message = state["messages"][-1]
+            # Extraction de la question de l'étudiant : le dernier HumanMessage.
+            # Le dernier message peut être la réponse d'un autre agent appelé avant
+            # celui-ci par le superviseur (ex. syllabus_explorer -> workload_estimator).
+            last_message = next(
+                (m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+                state["messages"][-1],
+            )
             user_query = str(last_message.content)
 
             # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
@@ -137,7 +142,7 @@ class WorkloadEstimatorPlugin(BaseAgentPlugin):
                 response_text = format_domain_response(tool_results)
 
             # Préfixage obligatoire avec l'identifiant pour la traçabilité
-            final_message = AIMessage(content=f"[Agent{self.name}]\n{response_text}")
+            final_message = AIMessage(content=f"[Agent {self.name}]\n{response_text}")
 
             return {
                 "messages": [final_message],

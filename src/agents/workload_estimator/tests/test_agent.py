@@ -37,8 +37,8 @@ def test_deterministic_tools():
     assert "1 document(s)" in fallback
 
 
-@patch("templates.agent_template.agent.ChatOllama")
-@patch("templates.agent_template.agent.get_vector_store")
+@patch("src.agents.workload_estimator.agent.ChatOllama")
+@patch("src.agents.workload_estimator.agent.get_vector_store")
 def test_agent_node_execution(mock_get_vector_store, mock_chat_ollama, agent):
     """Vérifie le flux d'exécution du nœud LangGraph avec mock du SLM et de ChromaDB."""
     # Mocking du Document ChromaDB
@@ -71,4 +71,44 @@ def test_agent_node_execution(mock_get_vector_store, mock_chat_ollama, agent):
     assert "messages" in output
     assert len(output["messages"]) == 1
     assert output["current_agent"] == agent.name
-    assert f"[{agent.name}]" in output["messages"][0].content
+    assert f"[Agent {agent.name}]" in output["messages"][0].content
+
+
+@patch("src.agents.workload_estimator.agent.ChatOllama")
+@patch("src.agents.workload_estimator.agent.get_vector_store")
+def test_agent_uses_student_question_after_other_agent(
+    mock_get_vector_store, mock_chat_ollama, agent
+):
+    """Régression CT-06 : un autre agent a répondu avant workload_estimator.
+
+    Le nœud doit répondre à la question de l'étudiant (dernier HumanMessage),
+    pas au message du précédent agent.
+    """
+    mock_retriever = MagicMock()
+    mock_retriever.invoke.return_value = []
+    mock_vector_store = MagicMock()
+    mock_vector_store.as_retriever.return_value = mock_retriever
+    mock_get_vector_store.return_value = mock_vector_store
+
+    mock_llm_instance = MagicMock()
+    mock_llm_instance.invoke.return_value = AIMessage(content="SD_327 : 25 h CM et 65 h TP.")
+    mock_chat_ollama.return_value = mock_llm_instance
+
+    question = "Quelle est la répartition entre CM et TP pour l'UE SD_327 (MLOps) ?"
+    state = {
+        "messages": [
+            HumanMessage(content=question),
+            AIMessage(content="[Agent syllabus_explorer]\nAucun renseignement trouvé."),
+        ],
+        "next_agent": None,
+        "current_agent": None,
+        "context_data": {},
+    }
+
+    agent.create_node()(state)
+
+    # Le retriever et le SLM reçoivent la question de l'étudiant
+    mock_retriever.invoke.assert_called_once_with(question)
+    sent_messages = mock_llm_instance.invoke.call_args[0][0]
+    assert isinstance(sent_messages[-1], HumanMessage)
+    assert sent_messages[-1].content == question
