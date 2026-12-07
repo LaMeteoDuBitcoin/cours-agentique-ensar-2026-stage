@@ -380,7 +380,6 @@ class CustomAgentPlugin(BaseAgentPlugin):
             elif _is_factual_ects_question(question, explicit_codes):
                 answer = _format_factual_ects(question, results)
             else:
-                
                 # Regrouper les extraits documentaires par code UE.
                 documents_par_ue: dict[str, list[str]] = {}
 
