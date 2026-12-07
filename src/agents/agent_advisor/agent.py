@@ -380,22 +380,50 @@ class CustomAgentPlugin(BaseAgentPlugin):
             elif _is_factual_ects_question(question, explicit_codes):
                 answer = _format_factual_ects(question, results)
             else:
-                blocks: list[str] = []
+                
+                # Regrouper les extraits documentaires par code UE.
+                documents_par_ue: dict[str, list[str]] = {}
+
                 for doc in docs:
                     metadata = doc.metadata or {}
-                    blocks.append(
-                        "SOURCE : " + str(metadata.get("source") or "inconnue")
-                        + "\nCODE_UE : " + str(metadata.get("code_ue") or "inconnu")
-                        + "\nSEMESTRE : " + str(metadata.get("semestre") or "inconnu")
-                        + "\nCONTENU :\n" + doc.page_content[:2400]
+
+                    code = str(metadata.get("code_ue") or "INCONNU").upper()
+                    source = str(metadata.get("source") or "inconnue")
+                    semestre = str(metadata.get("semestre") or "inconnu")
+                    filiere = str(metadata.get("filiere") or "non renseignée")
+                    ects = metadata.get("ects")
+
+                    extrait = (
+                        f"SOURCE : {source}\n"
+                        f"FILIÈRE : {filiere}\n"
+                        f"SEMESTRE : {semestre}\n"
+                        f"ECTS : {ects if ects is not None else 'non renseignés'}\n"
+                        f"CONTENU :\n{doc.page_content[:1800]}"
                     )
-                context = "\n\n--- DOCUMENT SUIVANT ---\n\n".join(blocks)
+
+                    documents_par_ue.setdefault(code, []).append(extrait)
+
+                blocks: list[str] = []
+
+                for code, extraits in documents_par_ue.items():
+                    blocks.append(
+                        f"=== DÉBUT DOCUMENTATION UE {code} ===\n"
+                        + "\n\n".join(extraits)
+                        + f"\n=== FIN DOCUMENTATION UE {code} ==="
+                    )
+
+                context = "\n\n".join(blocks)
+
                 prompt = (
                     "Tu es Advisor, conseiller académique. Réponds en français.\n"
                     "Utilise EXCLUSIVEMENT les extraits et résultats Python fournis.\n"
                     "RÈGLES :\n"
                     "1. N'invente aucune UE, compétence, condition ou crédit ECTS.\n"
                     "2. Chaque compétence doit appartenir au code UE de son document.\n"
+                    "2 bis. Les documents sont regroupés par UE. "
+                    "Pour chaque UE, utilise uniquement les compétences présentes "
+                    "entre ses propres marqueurs DÉBUT et FIN. "
+                    "Ne transfère jamais les compétences d'une UE vers une autre.\n"
                     "3. Ne recommande PAS une UE simplement parce qu'elle est présente "
                     "dans les extraits : vérifie le lien direct avec le métier demandé.\n"
                     "4. Si une UE est hors sujet, écarte-la de la recommandation.\n"
