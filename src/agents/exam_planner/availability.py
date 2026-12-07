@@ -1,7 +1,7 @@
 """Capacité de révision dans les créneaux fournis, hors estimation académique.
 
 Les pauses sont réservées pour un flux chronologique de sessions génériques.
-Aucune session n'est affectée à une UE : le placement définitif reste à réaliser.
+Aucune session n'est affectée ici à une UE : scheduling.py effectue ce placement.
 """
 
 from datetime import datetime, timedelta
@@ -167,7 +167,7 @@ def check_deadline_capacity(
 
     Les demandes des UE ayant des échéances communes ou successives sont cumulées
     et comparées à la capacité partagée. Les pauses aux changements d'UE et le
-    placement précis des futures sessions restent à contrôler par l'ordonnanceur.
+    placement précis des sessions sont contrôlés séparément par l'ordonnanceur.
     """
     exams = data.get("exams", {})
     checks = []

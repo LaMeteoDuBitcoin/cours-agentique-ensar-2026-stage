@@ -2,7 +2,8 @@
 
 Le flux actuellement disponible est : données structurées → validation →
 informations d'évaluation et capacité → pondération des priorités → répartition
-en minutes et contrôles par échéance → réponse de l'agent.
+en minutes et contrôles par échéance → placement et validation des sessions
+(si disponibilités fournies) → réponse de l'agent.
 L'extraction de ces données depuis une question en français reste à développer.
 
 ## Règle de priorité
@@ -55,15 +56,15 @@ une priorité implicite entre des informations potentiellement contradictoires.
 Les outils renvoient les scores et les minutes calculés, ou un statut
 `missing_input` / `invalid_input` sans répartition partielle. Les minutes sont
 ajoutées à la réponse directement par Python, même si le modèle est indisponible.
-Cette répartition ne place pas encore les révisions dans des créneaux datés et
-ne garantit donc pas leur faisabilité dans les disponibilités de l'étudiant.
+Sans disponibilités, cette répartition reste un budget par UE. Avec des créneaux,
+le flux ajoute désormais des sessions datées et leur validation indépendante.
 
 ## Vérification
 
 Depuis la racine du dépôt :
 
 ```bash
-uv run pytest src/agents/exam_planner/tests/ tests/test_agent_compliance.py -q
+uv run --no-sync pytest src/agents/exam_planner/tests/ tests/test_agent_compliance.py -q
 ```
 
 Les tests du nœud simulent le RAG et le SLM ; les calculs de priorité et
@@ -137,7 +138,7 @@ result = process_planning_request(planning_input, retrieved_docs=[])
 `process_exam_planning()` conserve l'interface Python précédente par arguments
 nommés et délègue à ce même flux. Le nœud valide l'entrée avant l'accès au RAG ;
 les erreurs sont restituées sans appel au modèle. Les disponibilités et paramètres
-fournis déterminent le budget utilisable ; ils ne produisent pas encore des sessions datées.
+fournis déterminent le budget utilisable, puis le placement des sessions datées.
 
 ## Informations d'évaluation
 
@@ -237,7 +238,7 @@ La politique est explicite :
 - Le plafond quotidien est partagé entre tous les créneaux d'une même journée.
 - Ce parcours chronologique établit une capacité pour des sessions génériques ;
   il ne recherche pas une capacité optimale sur toutes les combinaisons de blocs.
-  Les changements d'UE et le placement de leurs sessions seront traités ensuite.
+  Les changements d'UE sont pris en compte ensuite par le placement des sessions.
 
 Les champs principaux du résultat sont :
 
@@ -358,4 +359,74 @@ Cette formule est une heuristique de répartition selon l'urgence, la maîtrise 
 la contribution de l'épreuve à la note de son UE. Elle n'est ni une estimation de
 charge de travail, ni un calcul de crédits ECTS, ni une garantie de faisabilité
 d'un calendrier. Les contrôles de capacité sont réévalués sur les minutes pondérées ;
-le placement et la validation des sessions restent les étapes suivantes.
+le placement et la validation des sessions sont désormais effectués ensuite.
+
+
+## Sessions datées et validation indépendante
+
+`generate_revision_schedule(request, allocated_minutes, priority_scores=...)` et
+`validate_revision_schedule(request, allocated_minutes, sessions)` sont exposés
+par `tools.py` et implémentés dans `scheduling.py`. Ils sont purs : aucun appel
+au modèle, au RAG ou au réseau. Les disponibilités sont obligatoires pour ces
+outils. Les allocations doivent contenir exactement les UE de la demande, avec
+des minutes entières positives ou nulles, sans dépasser le plafond éventuel.
+
+Deux organisations sont calculées indépendamment sur les mêmes allocations :
+
+1. `priority` : scores décroissants, puis échéance et code UE pour départager.
+2. `priority_fit` : à chaque placement, recherche d'une UE dont **tout le temps
+   restant** tient dans la fin du créneau, pauses internes et plafond quotidien
+   compris. Parmi celles qui tiennent, la plus petite durée inutilisée gagne ;
+   la priorité départage les égalités. Si aucune ne tient entièrement, retour à
+   l'ordre de priorité pour placer un bloc partiel.
+
+Le flux transmet les scores effectivement utilisés pour l'allocation, y compris
+les poids documentaires. En appel direct sans `priority_scores`, les scores sont
+calculés depuis les examens sans poids documentaire, ou lus dans la demande en
+mode scores manuels. Les disponibilités sont triées et les créneaux adjacents
+fusionnés. Le travail est découpé selon `work_minutes`.
+Chaque bloc court, y compris au changement d'UE, compte comme une session pour
+la cadence des pauses. Une interruption entre créneaux peut satisfaire une pause.
+Le plafond quotidien et la cadence sont réinitialisés chaque jour. La journée
+d'examen est entièrement exclue pour l'UE concernée.
+
+Le résultat est disponible dans `revision_schedule` :
+
+- `status` : `complete` si toutes les minutes sont placées et validées, `partial` si le placement est incomplet, `invalid_schedule` si aucun essai ne respecte les contraintes ;
+- `strategy` : organisation retenue (`priority` ou `priority_fit`) ;
+- `alternatives` : bilan des deux essais, minutes restantes par UE, statut de validation et indicateur de sélection ;
+- `sessions` : liste de `{code_ue, start, end, minutes}` ;
+- `scheduled_minutes` et `remaining_minutes` par UE : travail placé et reste explicite ;
+- `validation` : statut `valid`, `incomplete` ou `invalid`, erreurs,
+  totaux par UE et indicateur `deadlines_checked` ;
+- `warnings` : minutes non placées ou absence de dates d'examen.
+
+Le validateur vérifie indépendamment les formats, les durées, l'appartenance aux
+créneaux, les échéances, les chevauchements, les pauses, les plafonds quotidiens
+et les totaux par UE. Il accepte aussi une liste de sessions produite ailleurs.
+En mode scores manuels, les sessions respectent les disponibilités mais les
+échéances ne peuvent pas être vérifiées ; cette limite est explicite.
+
+Chaque essai passe par le validateur indépendant. Seuls les essais `valid` ou
+`incomplete` sont admissibles ; un essai violant les contraintes est écarté.
+L'essai avec **la plus petite somme de minutes restantes** est retenu ; à égalité,
+la priorité pure gagne. Ce critère vise le volume total placé : il ne minimise
+pas spécifiquement le reste des UE les plus prioritaires. Le bilan par UE
+permet de voir ce compromis. Si les deux essais sont invalides, aucune session
+n'est renvoyée et toutes les minutes restent à placer.
+
+Les deux placements restent gloutons, sans recherche exhaustive ni réallocation
+des minutes. Le choix n'est optimal que parmi les deux essais calculés.
+Un planning partiel **ne démontre pas qu'aucun planning complet n'existe**. Les
+changements d'UE peuvent imposer davantage de pauses que le budget générique :
+un contrôle de capacité réussi ne garantit donc pas un placement complet.
+Les minutes restantes ne sont jamais présentées comme réalisées ou réattribuées.
+
+Le statut global `success` conserve son sens : les calculs ont abouti. Vérifier
+`revision_schedule.status` pour savoir si le calendrier est complet. Sans
+créneaux, `revision_schedule` vaut `None` et l'ancien mode reste disponible.
+La restitution Python affiche les sessions et le reste à placer même sans SLM.
+
+Sur Mac Intel, `--no-sync` utilise l'environnement déjà installé et évite une
+résolution de dépendances incompatible avec la plateforme ; il suppose que les
+dépendances de test sont déjà présentes.

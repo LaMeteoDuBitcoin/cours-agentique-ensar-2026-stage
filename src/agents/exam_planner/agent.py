@@ -1,7 +1,7 @@
 """Squelette de l'agent exam_planner (LangGraph + RAG + SLM).
 
 Priorités et répartition calculées en Python à partir d'entrées structurées.
-À compléter : extraction de la demande, RAG ciblé et placement des sessions.
+À compléter : extraction de la demande, RAG ciblé.
 """
 
 import os
@@ -45,7 +45,7 @@ class ExamPlannerPlugin(BaseAgentPlugin):
         Entrées structurées dans context_data["exam_planner"] :
         total_minutes (entier) et exams (UE -> exam_date et mastery_level),
         ou priority_scores (UE -> score) pour des priorités déjà calculées.
-        availability et session_parameters permettent de calculer le budget.
+        availability et session_parameters permettent de calculer le budget et les sessions.
         Sans disponibilité, fournir total_minutes ; avec disponibilités, c'est un plafond.
         reference_date (chaîne ISO ou objet date facultatif) fixe le jour de référence.
         L'extraction de ces entrées depuis le texte reste à développer.
@@ -121,7 +121,9 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 "Ne choisis pas automatiquement une épreuve parmi plusieurs et signale les "
                 "modalités absentes ou contradictoires.\n"
                 "7. Signale les contraintes de capacité indiquées par les outils. "
-                "Une répartition de minutes ne constitue pas encore un planning daté validé.\n\n"
+                "Ne présente un planning comme validé que si revision_schedule.status vaut complete ; "
+                "signale les minutes restantes si le planning est partiel. "
+                "Les sessions datées seront ajoutées automatiquement, ne les recopie pas.\n\n"
                 f"CONTEXTE RAG :\n{rag_context}\n\n"
                 f"RÉSULTATS DES OUTILS PYTHON :\n{tool_results}"
             )

@@ -235,3 +235,15 @@ def test_positive_percentage_underflow_is_not_interpreted_as_explicit_zero(input
     assert result["status"] == "success"
     assert result["priority_weighting"]["status"] == "neutral_fallback"
     assert result["allocated_minutes"] == {"UE_A": 240, "UE_B": 240}
+
+
+
+def test_documented_priority_allocation_is_preserved_by_single_schedule(inputs, documents):
+    inputs["availability"] = [{"start": "2026-11-30T09:00", "end": "2026-11-30T20:00"}]
+    result = process_planning_request(inputs, documents)
+    assert result["priority_scores"] == {"UE_A": 0.5, "UE_B": 1.5}
+    assert result["allocated_minutes"] == {"UE_A": 120, "UE_B": 360}
+    schedule = result["revision_schedule"]
+    assert schedule["status"] == "complete"
+    assert schedule["validation"]["scheduled_by_ue"] == result["allocated_minutes"]
+    assert "alternatives" not in schedule

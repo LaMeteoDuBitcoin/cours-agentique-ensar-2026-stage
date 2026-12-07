@@ -14,6 +14,7 @@ from .availability import check_deadline_capacity, compute_availability_budget
 from .contracts import validate_planning_request
 from .evaluations import extract_exam_requirements
 from .priorities import compute_priority_scores
+from .scheduling import generate_revision_schedule, validate_revision_schedule  # noqa: F401
 from .weighting import resolve_evaluation_weights
 
 
@@ -44,7 +45,7 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
 
     Les disponibilités fournies limitent le budget, pauses et plafond journalier
     compris. Les poids sont appliqués si toutes les épreuves ont une part fiable.
-    Le placement définitif des sessions reste à faire.
+    Les disponibilités déclenchent le placement et la validation des sessions.
     """
     validation = validate_planning_request(request)
     data = validation["data"]
@@ -111,6 +112,10 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
     )
     if weighting is not None:
         warnings += weighting["warnings"]
+    schedule = (generate_revision_schedule(data, allocated_minutes)
+                if budget else None)
+    if schedule is not None:
+        warnings += schedule["warnings"]
     return {
         "status": "success",
         "documents_analyzed": len(retrieved_docs),
@@ -118,6 +123,7 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
         "total_minutes": usable_minutes,
         "availability_budget": budget,
         "deadline_capacity_check": deadline_check,
+        "revision_schedule": schedule,
         "warnings": warnings,
         "priority_scores": priority_scores,
         "priority_weighting": weighting,
@@ -136,6 +142,21 @@ def format_exam_planning_response(tool_results: dict[str, Any]) -> str:
             for code_ue, minutes in tool_results["allocated_minutes"].items()
         )
         response = f"Répartition sur {tool_results['total_minutes']} min : {allocation}."
+        schedule = tool_results.get("revision_schedule")
+        if schedule is not None:
+            label = "Planning validé" if schedule["status"] == "complete" else "Planning partiel"
+            response += f"\n{label} :"
+            for session in schedule["sessions"]:
+                response += (
+                    f"\n- {session['start'][:10]} {session['start'][11:]}–"
+                    f"{session['end'][11:]} : {session['code_ue']} ({session['minutes']} min)"
+                )
+            if schedule["status"] != "complete":
+                remaining = "; ".join(
+                    f"{code} : {minutes} min"
+                    for code, minutes in schedule["remaining_minutes"].items() if minutes
+                )
+                response += f"\nReste à placer : {remaining}."
         if tool_results.get("warnings"):
             response += "\n" + " ".join(tool_results["warnings"])
         return response
