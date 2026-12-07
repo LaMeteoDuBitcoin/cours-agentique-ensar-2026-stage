@@ -99,3 +99,13 @@ def test_all_zero_scores_are_rejected():
     """Même avec un budget valide, il faut au moins un score strictement positif."""
     with pytest.raises(ValueError, match="strictement positif"):
         allocate_revision_time({"SD_212": 0.0, "SSI_212": 0.0}, 600)
+
+
+@pytest.mark.parametrize("scores,budget,expected", [
+    ({"UE_A": 1e308}, 480, {"UE_A": 480}),
+    ({"UE_A": 1e308, "UE_B": 1e308}, 480, {"UE_A": 240, "UE_B": 240}),
+    ({"UE_A": 1.0}, 10**400, {"UE_A": 10**400}),
+    ({"UE_A": 10**400, "UE_B": 10**400}, 3, {"UE_A": 2, "UE_B": 1}),
+])
+def test_large_finite_numbers_preserve_exact_integer_budget(scores, budget, expected):
+    assert allocate_revision_time(scores, budget) == expected

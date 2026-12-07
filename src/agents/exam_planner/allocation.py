@@ -4,6 +4,7 @@ Ce module reçoit des scores calculés par le module de priorités.
 Les durées sont exprimées en minutes entières.
 """
 
+from fractions import Fraction
 from math import isfinite
 
 
@@ -55,7 +56,7 @@ def allocate_revision_time(
         if (
             isinstance(score, bool)
             or not isinstance(score, (int, float))
-            or not isfinite(score)
+            or (isinstance(score, float) and not isfinite(score))
             or score < 0
         ):
             raise ValueError(f"Le score de {code_ue} doit être un nombre fini positif ou nul.")
@@ -64,11 +65,14 @@ def allocate_revision_time(
         raise ValueError("Au moins une UE doit avoir un score strictement positif.")
 
     # Étape 2 : Calculer les minutes théoriques de chaque UE, sans arrondir.
-    total_score = sum(priority_scores.values())
-    theoretical_minutes: dict[str, float] = {}
+    # Les fractions évitent les débordements flottants et garantissent la somme,
+    # même avec de grands scores finis ou de grands budgets entiers.
+    exact_scores = {code: Fraction(score) for code, score in priority_scores.items()}
+    total_score = sum(exact_scores.values(), Fraction(0))
+    theoretical_minutes: dict[str, Fraction] = {}
 
-    for code_ue, score in priority_scores.items():
-        theoretical_minutes[code_ue] = total_minutes * score / total_score
+    for code_ue, exact_score in exact_scores.items():
+        theoretical_minutes[code_ue] = total_minutes * exact_score / total_score
 
     # Étape 3 : Garder la partie entière de chaque durée.
     allocated_minutes: dict[str, int] = {}

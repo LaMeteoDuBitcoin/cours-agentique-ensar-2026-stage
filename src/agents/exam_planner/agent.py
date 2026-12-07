@@ -1,7 +1,7 @@
 """Squelette de l'agent exam_planner (LangGraph + RAG + SLM).
 
-À compléter : récupération ciblée des syllabus, priorités de révision
-et planification déterministe dans tools.py.
+Priorités et répartition calculées en Python à partir d'entrées structurées.
+À compléter : extraction de la demande, RAG ciblé et placement des sessions.
 """
 
 import os
@@ -15,7 +15,11 @@ from src.core.base_agent import BaseAgentPlugin
 from src.core.ingestion import get_vector_store
 from src.core.state import AgentState
 
-from .tools import format_exam_planning_response, process_exam_planning
+from .contracts import validate_planning_request
+from .tools import (
+    format_exam_planning_response,
+    process_planning_request,
+)
 
 
 class ExamPlannerPlugin(BaseAgentPlugin):
@@ -36,7 +40,16 @@ class ExamPlannerPlugin(BaseAgentPlugin):
         )
 
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
-        """Retourne la fonction exécutable (nœud LangGraph) de l'agent."""
+        """Retourne le nœud de l'agent.
+
+        Entrées structurées dans context_data["exam_planner"] :
+        total_minutes (entier) et exams (UE -> exam_date et mastery_level),
+        ou priority_scores (UE -> score) pour des priorités déjà calculées.
+        availability et session_parameters permettent de calculer le budget.
+        Sans disponibilité, fournir total_minutes ; avec disponibilités, c'est un plafond.
+        reference_date (chaîne ISO ou objet date facultatif) fixe le jour de référence.
+        L'extraction de ces entrées depuis le texte reste à développer.
+        """
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
         model_name = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:3b")
 
@@ -45,17 +58,32 @@ class ExamPlannerPlugin(BaseAgentPlugin):
 
         def node(state: AgentState) -> dict[str, Any]:
             nonlocal vector_store
-            if vector_store is None:
-                vector_store = get_vector_store(reindex_if_empty=False)
-
             # Extraction du dernier message reçu
             last_message = state["messages"][-1]
             user_query = str(last_message.content)
+
+            # Le contrat est vérifié avant tout accès au RAG ou au modèle.
+            context_data = state.get("context_data", {})
+            planning_input = (
+                context_data.get("exam_planner", {})
+                if isinstance(context_data, dict) else context_data
+            )
+            validation = validate_planning_request(planning_input)
+            if validation["data"] is None:
+                tool_results = process_planning_request(planning_input, [])
+                return {
+                    "messages": [AIMessage(content=(
+                        f"[{self.name}] {format_exam_planning_response(tool_results)}"
+                    ))],
+                    "current_agent": self.name,
+                }
 
             # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
             # TODO: Ajuster vos filtres ChromaDB (ex: {"code_ue": "..."}, {"semestre": "S8"})
             relevant_docs = []
             try:
+                if vector_store is None:
+                    vector_store = get_vector_store(reindex_if_empty=False)
                 retriever = vector_store.as_retriever(search_kwargs={"k": 2})
                 relevant_docs = retriever.invoke(user_query)
             except Exception:
@@ -67,9 +95,16 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 else "Aucun document spécifique trouvé."
             )
 
-            # Étape 2 : Exécution des outils Python déterministes (Règle d'or SLM)
-            # TODO: Calculer les priorités et construire un planning vérifié dans tools.py.
-            tool_results = process_exam_planning(user_query, relevant_docs)
+            # La récupération précède la pondération et l'allocation : les faits
+            # documentaires doivent modifier le vrai calcul, pas seulement le prompt.
+            tool_results = process_planning_request(validation["data"], relevant_docs)
+            if tool_results["status"] != "success":
+                return {
+                    "messages": [AIMessage(content=(
+                        f"[{self.name}] {format_exam_planning_response(tool_results)}"
+                    ))],
+                    "current_agent": self.name,
+                }
 
             # Étape 3 : Synthèse par le SLM avec Prompt Système défensif
             system_prompt = (
@@ -79,7 +114,14 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 "1. Base-toi EXCLUSIVEMENT sur les éléments du Contexte RAG et les Résultats des Outils fournis ci-dessous.\n"
                 "2. N'invente aucun cours, code d'UE ou prérequis non présent dans les données.\n"
                 "3. Si l'information est absente ou insuffisante, reconnais-le explicitement.\n"
-                "4. Reste concis (maximum 3 à 5 phrases claires).\n\n"
+                "4. Reste concis (maximum 3 à 5 phrases claires).\n"
+                "5. Ne recopie pas et ne recalcule pas les durées : "
+                "la répartition chiffrée sera ajoutée automatiquement à ta réponse.\n"
+                "6. Distingue écrit, oral, projet et pratique selon les évaluations extraites. "
+                "Ne choisis pas automatiquement une épreuve parmi plusieurs et signale les "
+                "modalités absentes ou contradictoires.\n"
+                "7. Signale les contraintes de capacité indiquées par les outils. "
+                "Une répartition de minutes ne constitue pas encore un planning daté validé.\n\n"
                 f"CONTEXTE RAG :\n{rag_context}\n\n"
                 f"RÉSULTATS DES OUTILS PYTHON :\n{tool_results}"
             )
@@ -89,12 +131,14 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 last_message,
             ]
 
-            try:
-                response = llm.invoke(messages)
-                response_text = str(response.content)
-            except Exception:
-                # Fallback défensif en cas d'indisponibilité temporaire du SLM
-                response_text = format_exam_planning_response(tool_results)
+            # Les durées sont toujours ajoutées par Python, y compris sans SLM.
+            response_text = format_exam_planning_response(tool_results)
+            if tool_results["status"] == "success":
+                try:
+                    response = llm.invoke(messages)
+                    response_text = f"{response.content}\n{response_text}"
+                except Exception:
+                    response_text = format_exam_planning_response(tool_results)
 
             # Préfixage obligatoire avec l'identifiant pour la traçabilité
             final_message = AIMessage(content=f"[{self.name}] {response_text}")

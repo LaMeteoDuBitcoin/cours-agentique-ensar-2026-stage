@@ -6,32 +6,139 @@ validation de format JSON ou parsing par regex DOIT être exécuté en pur Pytho
 Ne laissez jamais le SLM faire des additions ou des détections de cycles.
 """
 
+from datetime import date
 from typing import Any
 
+from .allocation import allocate_revision_time
+from .availability import check_deadline_capacity, compute_availability_budget
+from .contracts import validate_planning_request
+from .evaluations import extract_exam_requirements
+from .priorities import compute_priority_scores
+from .weighting import resolve_evaluation_weights
 
-def process_exam_planning(query: str, retrieved_docs: list[Any]) -> dict[str, Any]:
-    """TODO: Implémenter la logique de planification des révisions.
 
-    À développer : validation de la demande, extraction des informations d'examen,
-    calcul des priorités, répartition du temps, génération et validation du planning.
-    Le retour actuel est celui du squelette : aucun planning n'est encore calculé.
+def process_exam_planning(
+    query: str,
+    retrieved_docs: list[Any],
+    *,
+    priority_scores: dict[str, float] | None = None,
+    total_minutes: int | None = None,
+    exams: dict[str, dict[str, Any]] | None = None,
+    reference_date: date | str | None = None,
+    availability: list[dict[str, str]] | None = None,
+    session_parameters: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Interface compatible pour une répartition à partir d'arguments Python."""
+    return process_planning_request({
+        "priority_scores": priority_scores,
+        "total_minutes": total_minutes,
+        "exams": exams,
+        "reference_date": reference_date,
+        "availability": availability,
+        "session_parameters": session_parameters,
+    }, retrieved_docs)
 
-    Args:
-        query: Texte de la question de l'étudiant
-        retrieved_docs: Chunks documentaires extraits par ChromaDB
 
-    Returns:
-        Dictionnaire contenant les données chiffrées ou vérifiées.
+def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict[str, Any]:
+    """Valide le contrat complet avant tout calcul de priorités ou de minutes.
+
+    Les disponibilités fournies limitent le budget, pauses et plafond journalier
+    compris. Les poids sont appliqués si toutes les épreuves ont une part fiable.
+    Le placement définitif des sessions reste à faire.
     """
+    validation = validate_planning_request(request)
+    data = validation["data"]
+    if data is None:
+        return {
+            "status": validation["status"],
+            "documents_analyzed": len(retrieved_docs),
+            "errors": validation["errors"],
+            "summary": " ".join(
+                f"{error['field']} : {error['message']}" for error in validation["errors"]
+            ),
+        }
+
+    budget = compute_availability_budget(data) if "availability" in data else None
+    usable_minutes = budget["usable_minutes"] if budget else data["total_minutes"]
+    if usable_minutes == 0:
+        return {
+            "status": "insufficient_availability",
+            "documents_analyzed": len(retrieved_docs),
+            "requested_total_minutes": data.get("total_minutes"),
+            "total_minutes": 0,
+            "availability_budget": budget,
+            "summary": "Aucun temps de révision utilisable avant les échéances fournies.",
+        }
+
+    exams = data.get("exams")
+    codes = list(exams) if exams is not None else list(data["priority_scores"])
+    requirements = extract_exam_requirements(retrieved_docs, codes)
+    reference_date = date.fromisoformat(data["reference_date"])
+    weighting = None
+    if exams is not None:
+        exam_data = {code: dict(exam) for code, exam in exams.items()}
+        weighting = resolve_evaluation_weights(exam_data, requirements)
+        try:
+            priority_scores = compute_priority_scores(
+                exam_data, reference_date, evaluation_weights=weighting["weights"]
+            )
+        except ValueError:
+            # Les entrées sont déjà validées ; seul un poids documentaire trop
+            # faible pour la précision des scores peut imposer le repli numérique.
+            weighting["status"] = "neutral_fallback"
+            weighting["weights"] = dict.fromkeys(codes, 1.0)
+            for detail in weighting["details"].values():
+                detail["applied_factor"] = 1.0
+            weighting["warnings"].append(
+                "Pondération non appliquée au lot : précision numérique insuffisante."
+            )
+            priority_scores = compute_priority_scores(exam_data, reference_date)
+    else:
+        priority_scores = data["priority_scores"]
+    if not any(score > 0 for score in priority_scores.values()):
+        return {
+            "status": "no_revision_priority", "documents_analyzed": len(retrieved_docs),
+            "total_minutes": usable_minutes, "availability_budget": budget,
+            "priority_scores": priority_scores, "priority_weighting": weighting,
+            "evaluation_requirements": requirements,
+            "summary": "Les épreuves sélectionnées ont toutes un poids nul : aucune répartition calculée.",
+        }
+    allocated_minutes = allocate_revision_time(priority_scores, usable_minutes)
+    deadline_check = check_deadline_capacity(allocated_minutes, data, budget) if budget else None
+    warnings = (
+        budget["warnings"] + deadline_check["warnings"]
+        if budget is not None and deadline_check is not None else []
+    )
+    if weighting is not None:
+        warnings += weighting["warnings"]
     return {
         "status": "success",
         "documents_analyzed": len(retrieved_docs),
-        "summary": "Données traitées avec succès par les outils Python déterministes.",
+        "requested_total_minutes": data.get("total_minutes"),
+        "total_minutes": usable_minutes,
+        "availability_budget": budget,
+        "deadline_capacity_check": deadline_check,
+        "warnings": warnings,
+        "priority_scores": priority_scores,
+        "priority_weighting": weighting,
+        "reference_date": reference_date.isoformat() if exams is not None else None,
+        "allocated_minutes": allocated_minutes,
+        "evaluation_requirements": requirements,
+        "summary": "Répartition du temps de révision calculée en Python.",
     }
 
 
 def format_exam_planning_response(tool_results: dict[str, Any]) -> str:
-    """Génère une réponse formatée de secours si le SLM n'est pas disponible."""
+    """Restitue les minutes calculées sans les faire réécrire par le SLM."""
+    if tool_results.get("status") == "success":
+        allocation = "; ".join(
+            f"{code_ue} : {minutes} min"
+            for code_ue, minutes in tool_results["allocated_minutes"].items()
+        )
+        response = f"Répartition sur {tool_results['total_minutes']} min : {allocation}."
+        if tool_results.get("warnings"):
+            response += "\n" + " ".join(tool_results["warnings"])
+        return response
     summary = tool_results.get("summary", "")
     analyzed = tool_results.get("documents_analyzed", 0)
-    return f"Traitement effectué : {summary} ({analyzed} document(s) analysé(s))."
+    return f"{summary} ({analyzed} document(s) analysé(s))."
