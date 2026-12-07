@@ -27,6 +27,14 @@ WORKLOAD_INTENT = re.compile(
     r"\b(?:charge\s+(?:de\s+travail|hebdomadaire)|volume\s+(?:de\s+travail|horaire)|"
     r"surcharge|engorgement)\b"
 )
+RESET_REQUEST = re.compile(
+    r"\b(nouvelle demande|recommençons|recommencer|remets? à zéro)\b", re.IGNORECASE
+)
+
+
+def is_reset_request(query: str) -> bool:
+    """Reconnaît les mêmes commandes pour le filtre et la collecte."""
+    return bool(RESET_REQUEST.search(query))
 
 
 def request_scope_refusal(query: str, *, allow_followup: bool = False) -> str | None:
@@ -43,7 +51,8 @@ def request_scope_refusal(query: str, *, allow_followup: bool = False) -> str | 
     if WORKLOAD_INTENT.search(normalized) and not planning_intent:
         return ("Requête hors périmètre pour le planificateur de révisions, refus. "
                 "L'estimation de charge de travail relève d'un autre agent spécialisé.")
-    if not UE_CODE_PATTERN.search(query) and not planning_intent and not allow_followup:
+    if (not UE_CODE_PATTERN.search(query) and not planning_intent
+            and not allow_followup and not is_reset_request(query)):
         return ("Requête hors sujet pour le planificateur de révisions, refus. "
                 "Je peux aider à préparer les examens dans un cadre académique.")
     return None

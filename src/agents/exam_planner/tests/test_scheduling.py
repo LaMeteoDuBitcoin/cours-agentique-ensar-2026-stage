@@ -208,11 +208,11 @@ def test_varied_requests_always_preserve_constraints_and_minutes(request_data):
 
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_calendar_is_returned_even_when_rag_and_model_fail(store, model, request_data):
     store.side_effect = RuntimeError("RAG indisponible")
-    model.return_value.invoke.side_effect = RuntimeError("SLM indisponible")
+    model.side_effect = RuntimeError("SLM indisponible")
     result = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="Organise mes révisions")],
         "context_data": {"exam_planner": request_data},

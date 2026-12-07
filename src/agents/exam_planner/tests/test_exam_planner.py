@@ -1,6 +1,6 @@
 """Tests du squelette exam_planner avec simulation du modèle et du RAG.
 
-Ces tests s'exécutent en < 100 ms via pytest, sans GPU ni connexion réseau.
+Ces tests s'exécutent sans GPU ni connexion réseau.
 """
 
 from datetime import date
@@ -53,7 +53,7 @@ def test_exam_planning_reports_invalid_input(total_minutes, scores):
     assert "allocated_minutes" not in result
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_exam_planner_node_execution(mock_get_vector_store, mock_chat_ollama, agent):
     """Vérifie le flux d'exécution du nœud LangGraph avec mock du SLM et de ChromaDB."""
@@ -70,9 +70,7 @@ def test_exam_planner_node_execution(mock_get_vector_store, mock_chat_ollama, ag
     mock_get_vector_store.return_value = mock_vector_store
 
     # Mocking du LLM Ollama
-    mock_llm_instance = MagicMock()
-    mock_llm_instance.invoke.return_value = AIMessage(content="Réponse synthétisée par l'agent.")
-    mock_chat_ollama.return_value = mock_llm_instance
+    mock_chat_ollama.return_value = AIMessage(content="Réponse synthétisée par l'agent.")
 
     node = agent.create_node()
     state = {
@@ -88,12 +86,12 @@ def test_exam_planner_node_execution(mock_get_vector_store, mock_chat_ollama, ag
     assert len(output["messages"]) == 1
     assert output["current_agent"] == agent.name
     assert f"[Agent {agent.name}]" in output["messages"][0].content
-    mock_llm_instance.invoke.assert_not_called()
+    mock_chat_ollama.assert_not_called()
     assert "total_minutes" in output["messages"][0].content
 
 
 @pytest.mark.parametrize("slm_available", [True, False])
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 @pytest.mark.parametrize("use_exams", [False, True])
 def test_agent_allocates_480_minutes(
@@ -101,11 +99,11 @@ def test_agent_allocates_480_minutes(
 ):
     """Le vrai calcul est appelé depuis le nœud et ses minutes sont restituées."""
     mock_get_vector_store.return_value.as_retriever.return_value.invoke.return_value = []
-    llm = mock_chat_ollama.return_value
+    llm = mock_chat_ollama
     if slm_available:
-        llm.invoke.return_value = AIMessage(content="Voici la répartition des révisions.")
+        llm.return_value = AIMessage(content="Voici la répartition des révisions.")
     else:
-        llm.invoke.side_effect = RuntimeError("SLM indisponible")
+        llm.side_effect = RuntimeError("SLM indisponible")
 
     scores = {"UE_A": 1, "UE_B": 3, "UE_C": 4}
     planning_input = {"total_minutes": 480, "priority_scores": scores}
@@ -131,17 +129,14 @@ def test_agent_allocates_480_minutes(
         output = agent.create_node()(state)
 
     allocate.assert_called_once_with(scores, 480)
-    llm.invoke.assert_called_once()
-    # Vérifie aussi la transmission des résultats réels au prompt de synthèse.
-    prompt = llm.invoke.call_args.args[0][0].content
-    assert "'allocated_minutes': {'UE_A': 60, 'UE_B': 180, 'UE_C': 240}" in prompt
+    mock_chat_ollama.assert_not_called()
     text = output["messages"][0].content
     assert text.startswith("[Agent exam_planner]")
     assert "Répartition sur 480 min : UE_A : 60 min; UE_B : 180 min; UE_C : 240 min." in text
     assert output["current_agent"] == "exam_planner"
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_agent_rejects_past_exam_before_allocation(
     mock_get_vector_store, mock_chat_ollama, agent
@@ -161,22 +156,22 @@ def test_agent_rejects_past_exam_before_allocation(
         output = agent.create_node()(state)
 
     allocate.assert_not_called()
-    mock_chat_ollama.return_value.invoke.assert_not_called()
+    mock_chat_ollama.assert_not_called()
     assert "déjà passée" in output["messages"][0].content
 
 
 @pytest.fixture
 def isolated_node():
     with (
-        patch("src.agents.exam_planner.agent.ChatOllama") as model,
+        patch("langchain_ollama.ChatOllama.invoke") as model,
         patch("src.agents.exam_planner.agent.get_vector_store") as store,
     ):
         store.return_value.as_retriever.return_value.invoke.return_value = []
-        model.return_value.invoke.return_value = AIMessage(content="Synthèse de révision.")
-        yield ExamPlannerPlugin().create_node(), store, model.return_value
+        model.return_value = AIMessage(content="Synthèse de révision.")
+        yield ExamPlannerPlugin().create_node(), store, model
 
 
-def test_second_agent_uses_latest_human_for_extraction_rag_and_model(isolated_node):
+def test_second_agent_uses_latest_human_for_extraction_and_rag(isolated_node):
     from ..request_parsing import structure_student_request
 
     node, store, model = isolated_node
@@ -184,16 +179,18 @@ def test_second_agent_uses_latest_human_for_extraction_rag_and_model(isolated_no
     other_answer = AIMessage(content="[Agent syllabus_explorer] Consultez SD_322 et MGT_102.")
     messages = [HumanMessage(content="Une ancienne question sur SD_321"),
                 AIMessage(content="Une ancienne réponse"), question, other_answer]
-    with patch("src.agents.exam_planner.agent.structure_student_request",
+    with patch("src.agents.exam_planner.dialogue.structure_student_request",
                wraps=structure_student_request) as extract:
         result = node({"messages": messages, "context_data": {},
                        "current_agent": "syllabus_explorer", "next_agent": "exam_planner"})
     extract.assert_called_once_with(question.content)
-    store.return_value.as_retriever.return_value.invoke.assert_called_once_with(question.content)
-    sent = model.invoke.call_args.args[0]
-    assert isinstance(sent[-1], HumanMessage)
-    assert sent[-1] is question
-    assert other_answer not in sent
+    store.return_value.as_retriever.assert_called_once_with(
+        search_kwargs={"k": 2, "filter": {"code_ue": "SD_212"}}
+    )
+    store.return_value.as_retriever.return_value.invoke.assert_called_once_with(
+        "SD_212 modalités évaluation barème"
+    )
+    model.assert_not_called()
     text = result["messages"][0].content
     assert text.startswith("[Agent exam_planner] ")
     assert "SD_212 : 90 min" in text
@@ -201,10 +198,13 @@ def test_second_agent_uses_latest_human_for_extraction_rag_and_model(isolated_no
     assert messages[-1] is other_answer  # L'historique fourni n'est pas modifié.
 
 
-@pytest.mark.parametrize("content", ["", " ", "\n\t"])
-def test_empty_model_response_keeps_deterministic_answer(isolated_node, content):
+@pytest.mark.parametrize("content", [
+    "", "Répartissez 60 minutes par épreuve.",
+    "Le planning de révision est prévu pour le 16 décembre 2099.",
+])
+def test_model_cannot_add_durations_or_dates_to_deterministic_answer(isolated_node, content):
     node, store, model = isolated_node
-    model.invoke.return_value = AIMessage(content=content)
+    model.return_value = AIMessage(content=content)
     result = node({
         "messages": [HumanMessage(content="Organise mes révisions")],
         "context_data": {"exam_planner": {
@@ -212,10 +212,13 @@ def test_empty_model_response_keeps_deterministic_answer(isolated_node, content)
         }},
         "current_agent": None, "next_agent": None,
     })
-    model.invoke.assert_called_once()
+    model.assert_not_called()
     store.assert_called_once()
     text = result["messages"][0].content
-    assert text == "[Agent exam_planner] Répartition sur 50 min : SD_212 : 50 min."
+    assert text == (
+        "[Agent exam_planner] Répartition sur 50 min : SD_212 : 50 min.\n"
+        "Documentation absente ou inaccessible ; aucun barème documentaire appliqué."
+    )
 
 
 @pytest.mark.parametrize("messages", [[], [AIMessage(content="Réponse d'un autre agent")]])
@@ -226,7 +229,7 @@ def test_missing_human_message_returns_explicit_response(isolated_node, messages
     assert "Aucune question de l'étudiant" in result["messages"][0].content
     assert result["messages"][0].content.startswith("[Agent exam_planner] ")
     store.assert_not_called()
-    model.invoke.assert_not_called()
+    model.assert_not_called()
 
 
 @pytest.mark.parametrize("question", [
@@ -242,7 +245,7 @@ def test_missing_human_message_returns_explicit_response(isolated_node, messages
 ])
 def test_misrouted_requests_are_refused_before_tools_and_model(isolated_node, question):
     node, store, model = isolated_node
-    with patch("src.agents.exam_planner.agent.structure_student_request") as extract:
+    with patch("src.agents.exam_planner.agent.collect") as extract:
         result = node({
             "messages": [HumanMessage(content=question), AIMessage(content=(
                 "[Agent syllabus_explorer] Voici des conseils de révision pour SD_212."
@@ -255,25 +258,33 @@ def test_misrouted_requests_are_refused_before_tools_and_model(isolated_node, qu
     assert result["current_agent"] == "exam_planner"
     extract.assert_not_called()
     store.assert_not_called()
-    model.invoke.assert_not_called()
+    model.assert_not_called()
 
 
-@pytest.mark.parametrize("question", [
-    "Organise mes révisions", "Organise mes revisions", "Prépare mon examen",
-    "Je veux un planning Pomodoro", "Réviser les épreuves", "SD_212 maîtrise 2",
-    "Quel est le barème et les modalités d'évaluation de SSI_322 ?",
-    "Je veux réviser SD_212 malgré une forte charge de travail.",
+@pytest.mark.parametrize("question,expected,uses_rag", [
+    ("Organise mes révisions", "total_minutes", False),
+    ("Organise mes revisions", "total_minutes", False),
+    ("Prépare mon examen", "total_minutes", False),
+    ("Je veux un planning Pomodoro", "disponibilités datées", False),
+    ("Réviser les épreuves", "total_minutes", False),
+    ("SD_212 maîtrise 2", "total_minutes", False),
+    ("Quel est le barème et les modalités d'évaluation de SSI_322 ?",
+     "SSI_322 — modalités et barème", True),
+    ("Je veux réviser SD_212 malgré une forte charge de travail.", "total_minutes", False),
 ])
-def test_legitimate_requests_reach_contract_validation(isolated_node, question):
+def test_legitimate_requests_use_their_intent_contract(isolated_node, question, expected, uses_rag):
     node, store, model = isolated_node
     result = node({"messages": [HumanMessage(content=question)], "context_data": {},
                    "current_agent": None, "next_agent": None})
     text = result["messages"][0].content
     assert "refus" not in text.casefold()
-    assert "total_minutes" in text  # La clarification des entrées reste nécessaire.
+    assert expected in text
     assert text.startswith("[Agent exam_planner] ")
-    store.assert_not_called()
-    model.invoke.assert_not_called()
+    if uses_rag:
+        store.assert_called_once_with(reindex_if_empty=False)
+    else:
+        store.assert_not_called()
+    model.assert_not_called()
 
 
 def test_ue_in_assistant_message_does_not_make_recipe_in_scope(isolated_node):
@@ -285,4 +296,4 @@ def test_ue_in_assistant_message_does_not_make_recipe_in_scope(isolated_node):
     })
     assert "hors sujet" in result["messages"][0].content
     store.assert_not_called()
-    model.invoke.assert_not_called()
+    model.assert_not_called()

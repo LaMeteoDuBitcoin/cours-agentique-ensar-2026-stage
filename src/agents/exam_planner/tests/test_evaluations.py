@@ -11,7 +11,7 @@ from src.core.ingestion import load_and_chunk_syllabus
 
 from ..agent import ExamPlannerPlugin
 from ..evaluations import extract_exam_requirements
-from ..tools import process_exam_planning
+from ..tools import format_exam_planning_response, process_exam_planning
 
 
 @pytest.fixture
@@ -183,24 +183,34 @@ def test_extraction_enriches_tools_without_reweighting_scores(make_doc):
     assert result["evaluation_requirements"]["UE_A"]["status"] == "complete"
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
-def test_node_passes_retrieved_evaluation_facts_and_sources_to_slm(store, model, make_doc):
+def test_node_returns_retrieved_evaluation_facts_and_sources_without_generation(store, model, make_doc):
     store.return_value.as_retriever.return_value.invoke.return_value = [
         make_doc("- Projet : 100%")
     ]
-    model.return_value.invoke.return_value = AIMessage(content="Préparation du projet.")
+    model.return_value = AIMessage(content="Préparation du projet.")
     output = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="Révisions")],
         "current_agent": None, "next_agent": None,
         "context_data": {"exam_planner": {"total_minutes": 480, "priority_scores": {"UE_A": 1}}},
     })
-    prompt = model.return_value.invoke.call_args.args[0][0].content
-    assert "'evaluation_requirements':" in prompt
-    assert "'modalities': ['project']" in prompt
-    assert "'source': 'syllabus.md'" in prompt
-    assert "'weight_percent': 100.0" in prompt
-    assert "UE_A : 480 min" in output["messages"][0].content
+    model.assert_not_called()
+    text = output["messages"][0].content
+    assert "Évaluations documentées" in text
+    assert "Projet ; 100 % de la note de l'UE ; source : syllabus.md" in text
+    assert "UE_A : 480 min" in text
+
+
+def test_deterministic_response_keeps_documentary_conflicts_visible(make_doc):
+    result = process_exam_planning(
+        "", [make_doc("- Projet : 50%"), make_doc("- Projet : 100%")],
+        priority_scores={"UE_A": 1}, total_minutes=120,
+    )
+    response = format_exam_planning_response(result)
+    assert "UE_A (conflict)" in response
+    assert "contradictoires" in response
+    assert "UE_A : 120 min" in response
 
 
 def test_negated_oral_is_not_a_positive_modality(make_doc):

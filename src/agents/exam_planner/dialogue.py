@@ -12,6 +12,7 @@ from src.core.state import AgentState
 
 from .contracts import validate_planning_request
 from .request_parsing import UE_CODE_PATTERN, structure_student_request
+from .scope import is_reset_request
 
 
 def plain(text: str) -> str:
@@ -21,6 +22,10 @@ def plain(text: str) -> str:
 
 
 def identify_intent(query: str, previous: str | None = None) -> str:
+    # Les noms de champs JSON (priority_scores, assessment_label...) sont des
+    # données, pas de nouvelles consignes de changement d'intention.
+    if query.strip().startswith("{"):
+        return previous or "allocation"
     text = plain(query)
     if re.search(r"\b(calendrier|planning|emploi du temps|pomodoro|creneaux?|sessions?)\b", text):
         return "calendar"
@@ -50,6 +55,31 @@ def merge_request(previous: dict[str, Any], update: dict[str, Any]) -> dict[str,
         else:
             result[key] = deepcopy(value)
     return result
+
+
+def merge_planning_request(previous: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    """Change de source uniquement si une seule alternative est explicitement fournie."""
+    result = merge_request(previous, update)
+    sources = [key for key in ("exams", "priority_scores") if update.get(key) is not None]
+    if len(sources) == 1:
+        other = "priority_scores" if sources[0] == "exams" else "exams"
+        result.pop(other, None)
+    return result
+
+
+def restore_dialogue(state: AgentState) -> dict[str, Any]:
+    """Restaure une copie valide ; ignore les instantanés mal formés."""
+    context = state.get("context_data") or {}
+    candidates = [context.get("exam_planner_dialogue")]
+    candidates.extend(
+        message.additional_kwargs.get("exam_planner_dialogue")
+        for message in reversed(state.get("messages", [])) if isinstance(message, AIMessage)
+    )
+    for saved in candidates:
+        if (isinstance(saved, dict) and isinstance(saved.get("request"), dict)
+                and saved.get("intent") in ("document", "allocation", "priorities", "calendar")):
+            return deepcopy(saved)
+    return {"request": {}, "intent": None}
 
 
 def extract_update(
@@ -115,48 +145,53 @@ def extract_update(
                     re.escape(code) + r"(.*?)(?=\b[A-Z]{2,3}_\d{3}\b|$)", remaining, re.IGNORECASE
                 )
                 segment = match[1] if match else ""
-            matches = [m for m in french_dates if m[0] in segment]
+            matches = list(re.finditer(french_dates[0].re, segment))
             if len({m[0] for m in matches}) > 1:
                 raise ValueError(f"Plusieurs dates pour {code} : précisez l'échéance.")
-            if matches and matches[0][3]:
+            if matches:
                 m = matches[0]
-                value = f"{m[3]}-{months.index(m[2].lower()) + 1:02d}-{int(m[1]):02d}"
+                # Une correction sans année invalide l'ancienne date au lieu de
+                # la réutiliser. Le contrat demandera une date complète avant calcul.
+                value = (f"{m[3]}-{months.index(m[2].lower()) + 1:02d}-{int(m[1]):02d}"
+                         if m[3] else m[0])
                 if exam.get("exam_date") not in (None, value):
                     raise ValueError(f"Dates contradictoires pour {code}.")
                 exam["exam_date"] = value
     # Les créneaux sont communs ; seules les données d'examen demandent une UE.
-    ambiguous = re.search(r"maîtrise|maitrise|niveau|\d{4}-\d{2}-\d{2}", remaining, re.IGNORECASE)
+    ambiguous = re.search(
+        r"maîtrise|maitrise|niveau|\d{4}-\d{2}-\d{2}|\d+(?:[.,]\d+)?\s*/\s*5\b",
+        remaining, re.IGNORECASE,
+    )
     if not codes and len(existing) > 1 and (ambiguous or french_dates):
         raise ValueError("Pour quelle UE donnez-vous ces précisions ? Indiquez son code.")
+    # Mentionner une UE déjà couverte par les scores ne fournit pas un examen.
+    scores = previous.get("priority_scores")
+    if (isinstance(scores, dict) and codes and codes <= scores.keys()
+            and all(value is None for exam in extracted.get("exams", {}).values()
+                    for value in exam.values())):
+        extracted.pop("exams", None)
     return cast(dict[str, Any], extracted)
 
 
 def collect(state: AgentState, query: str) -> tuple[dict[str, Any], str, str | None]:
     context = state.get("context_data") or {}
-    saved = context.get("exam_planner_dialogue", {}) if isinstance(context, dict) else {}
-    if not saved:
-        # Le refus global remplace context_data, mais conserve les messages.
-        # L'instantané préserve aussi les données initialement structurées.
-        for message in reversed(state.get("messages", [])):
-            if isinstance(message, AIMessage):
-                snapshot = message.additional_kwargs.get("exam_planner_dialogue")
-                if isinstance(snapshot, dict):
-                    saved = snapshot
-                    break
-    request = deepcopy(saved.get("request", {}))
+    saved = restore_dialogue(state)
+    request = saved["request"]
     intent = saved.get("intent")
-    if isinstance(context, dict) and "exam_planner" in context:
+    if is_reset_request(query):
+        request, intent = {}, None
+    elif "exam_planner" in context:
         supplied = context["exam_planner"]
         if not isinstance(supplied, dict):
             return request, intent or "allocation", "Les données de révision doivent être un objet."
-        request = merge_request(request, supplied)
-    if re.search(
-        r"\b(nouvelle demande|recommençons|recommencer|remets? à zéro)\b", query, re.IGNORECASE
-    ):
-        request, intent = {}, None
+        request = merge_planning_request(request, supplied)
     intent = identify_intent(query, intent)
     try:
-        request = merge_request(request, extract_update(query, request, intent=intent))
+        update = extract_update(query, request, intent=intent)
+        # Un JSON de scores est une demande de calcul, même après une consultation.
+        if query.strip().startswith("{") and "priority_scores" in update and intent == "document":
+            intent = "allocation"
+        request = merge_planning_request(request, update)
     except ValueError as exc:
         return request, intent, str(exc)
     return request, intent, None
@@ -191,7 +226,7 @@ def clarify(request: dict[str, Any], intent: str) -> str | None:
         details.append(label)
     purpose = {
         "priorities": "calculer vos priorités de révision",
-        "calendar": "établir votre calendrier de révision",
+        "calendar": "établir votre planning de révision (type Pomodoro)",
         "allocation": "répartir votre temps de révision",
     }[intent]
     prefix = (

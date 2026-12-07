@@ -141,11 +141,11 @@ def test_binome_duration_formatter_is_preserved(minutes, expected):
     assert format_duration(minutes) == expected
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_raw_french_request_with_explicit_future_date_reaches_same_agent_flow(store, model):
     store.side_effect = RuntimeError("RAG indisponible")
-    model.return_value.invoke.side_effect = RuntimeError("SLM indisponible")
+    model.side_effect = RuntimeError("SLM indisponible")
     result = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="SD_212 maîtrise 2 le 2099-12-02, 90 min")],
         "context_data": {}, "current_agent": None, "next_agent": None,

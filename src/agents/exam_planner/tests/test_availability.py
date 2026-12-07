@@ -238,31 +238,30 @@ def test_valid_contract_cannot_overflow_allocator(budget, scores):
     assert sum(result["allocated_minutes"].values()) == budget
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_agent_receives_capacity_and_evaluations_in_same_flow(store, model, planning_input):
     doc = Document(page_content="- Projet : 100%", metadata={
         "code_ue": "UE_A", "source": "UE_A.md", "section_title": "Modalités d'Évaluation"
     })
     store.return_value.as_retriever.return_value.invoke.return_value = [doc]
-    model.return_value.invoke.return_value = AIMessage(content="Répartition calculée.")
+    model.return_value = AIMessage(content="Répartition calculée.")
     result = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="Révisions")], "context_data": {"exam_planner": planning_input},
         "current_agent": None, "next_agent": None,
     })
-    prompt = model.return_value.invoke.call_args.args[0][0].content
-    assert "'availability_budget':" in prompt
-    assert "'usable_minutes': 50" in prompt
-    assert "'evaluation_requirements':" in prompt
-    assert "'modalities': ['project']" in prompt
-    assert "UE_A : 50 min" in result["messages"][0].content
+    model.assert_not_called()
+    text = result["messages"][0].content
+    assert "UE_A : 50 min" in text
+    assert "Planning validé" in text
+    assert "Projet ; 100 % de la note de l'UE ; source : UE_A.md" in text
 
 
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_initialization_failure_of_rag_preserves_deterministic_fallback(store, model, planning_input):
     store.side_effect = RuntimeError("RAG indisponible")
-    model.return_value.invoke.side_effect = RuntimeError("SLM indisponible")
+    model.side_effect = RuntimeError("SLM indisponible")
     result = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="Révisions")], "context_data": {"exam_planner": planning_input},
         "current_agent": None, "next_agent": None,

@@ -32,6 +32,15 @@ il faut nommer celle que l'on précise. Les corrections entre tours remplacent l
 valeurs précédentes ; deux valeurs contradictoires dans un même message sont
 signalées. « Nouvelle demande » remet la collecte à zéro.
 
+Une correction de date sans année remplace l'ancienne échéance par une donnée
+à préciser : aucun calcul ne reprend avant de recevoir une date complète. Cette
+attente est conservée même si le contexte doit être restauré depuis l'historique.
+Fournir uniquement `exams` ou `priority_scores` remplace la source alternative
+en mémoire ; fournir les deux dans un même message reste un conflit. Les autres
+données collectées sont conservées. Les noms de champs JSON ne changent pas
+l'intention en cours ; après une consultation de barème, un JSON de scores
+ouvre une répartition.
+
 Les dates acceptées sont ISO ou françaises avec année explicite. Sans année,
 l'agent demande la date complète, sans choisir d'année. Un créneau peut être écrit
 `2099-12-10T09:00 à 10:00` ; plusieurs créneaux sont acceptés. Les structures complexes
@@ -51,8 +60,10 @@ ne peut traiter que les tours qui lui sont effectivement transmis.
 La recherche récupère au plus deux extraits par UE avec un filtre `code_ue`.
 La consultation restitue les preuves extraites sans génération par le modèle.
 Les absences documentaires, données manquantes, données invalides et capacités
-insuffisantes sont signalées séparément. La synthèse du planning conserve son
-repli déterministe lorsque le modèle est indisponible.
+insuffisantes sont signalées séparément. Toute la restitution du planificateur
+est déterministe : minutes, sessions, avertissements, évaluations et sources
+proviennent des outils Python. Aucun appel au modèle de génération n'est effectué
+par cet agent ; Ollama reste utilisé pour les embeddings et le routage du superviseur.
 
 ## Règle de priorité
 
@@ -103,7 +114,7 @@ une priorité implicite entre des informations potentiellement contradictoires.
 
 Les outils renvoient les scores et les minutes calculés, ou un statut
 `missing_input` / `invalid_input` sans répartition partielle. Les minutes sont
-ajoutées à la réponse directement par Python, même si le modèle est indisponible.
+ajoutées à la réponse directement par Python, sans appel au générateur.
 Sans disponibilités, cette répartition reste un budget par UE. Avec des créneaux,
 le flux ajoute désormais des sessions datées et leur validation indépendante.
 
@@ -115,8 +126,22 @@ Depuis la racine du dépôt :
 uv run --no-sync pytest src/agents/exam_planner/tests/ tests/test_agent_compliance.py -q
 ```
 
-Les tests du nœud simulent le RAG et le SLM ; les calculs de priorité et
-d'allocation sont exécutés réellement.
+Les tests du nœud simulent le RAG et vérifient l'absence d'appel au générateur ;
+les calculs de priorité et d'allocation sont exécutés réellement.
+
+Les tests d'intégration réels sont exclus par défaut. Avec Ollama démarré,
+les modèles configurés disponibles et l'index déjà alimenté, lancer depuis
+la racine du dépôt :
+
+```bash
+EXAM_PLANNER_LIVE=1 uv run --no-sync pytest -s -q \
+  src/agents/exam_planner/tests/test_ollama_integration.py
+```
+
+Ils vérifient les évaluations retrouvées dans le corpus, la restitution
+déterministe sans génération, une correction de date et le dialogue de calendrier
+via le superviseur utilisant réellement Ollama. Ils utilisent des dates futures
+fixes et peuvent prendre plusieurs minutes sur CPU.
 
 ## Contrat et validation des entrées
 
@@ -250,9 +275,9 @@ Sans sélection entre plusieurs épreuves, les priorités restent non pondérée
 
 `process_planning_request()` expose ces résultats dans `evaluation_requirements`.
 Le nœud récupère les extraits avant d'appeler le flux de calcul : leurs poids
-influencent donc les minutes calculées, puis la synthèse par le modèle. La réponse de secours actuelle conserve la répartition des minutes ;
-la présentation détaillée de ces informations sera ajoutée avec la restitution
-finale du planning. La recherche RAG ciblée reste à compléter séparément.
+influencent donc les minutes calculées. La restitution Python affiche les
+évaluations documentées, leurs poids, leurs sources et les avertissements
+d'extraction, sans leur attribuer de durée de révision supplémentaire.
 
 Les informations documentaires manquantes n'annulent pas l'allocation actuelle :
 elle revient, pour l'ensemble du lot, aux scores d'échéance et de maîtrise.
@@ -327,7 +352,7 @@ par `priority_scores` ne sont pas repondérés.
 
 Les tests couvrent les anciens appels, les erreurs de contrat, les dates normalisées,
 les pauses entre créneaux, les échéances partagées, les calculs de priorité,
-l'allocation, l'extraction documentaire et le passage des résultats au modèle.
+l'allocation, l'extraction documentaire et la restitution déterministe des résultats.
 La revue parallèle a aussi conduit à corriger :
 
 - les débordements flottants de l'allocation, désormais calculée en fractions exactes ;
@@ -390,7 +415,7 @@ Le résultat est exposé dans `priority_weighting` :
 - `details` par UE : épreuve sélectionnée et ses preuves, libellés candidats,
   `documented_factor`, `applied_factor`, `basis` et `reason` ;
 - `warnings` : motifs de non-application, également restitués dans la réponse
-  déterministe, y compris si le modèle est indisponible.
+  déterministe, sans appel au générateur.
 
 Les informations documentaires originales ne sont pas écrasées : une part calculée
 à partir des coefficients ne devient pas un pourcentage prétendument extrait.
@@ -453,7 +478,7 @@ Les minutes restantes ne sont jamais présentées comme réalisées ou réattrib
 Le statut global `success` conserve son sens : les calculs ont abouti. Vérifier
 `revision_schedule.status` pour savoir si le calendrier est complet. Sans
 créneaux, `revision_schedule` vaut `None` et l'ancien mode reste disponible.
-La restitution Python affiche les sessions et le reste à placer même sans SLM.
+La restitution Python affiche les sessions et le reste à placer sans SLM.
 
 Sur Mac Intel, `uv run --no-sync pytest ...` utilise l'environnement déjà installé
 et évite une résolution de dépendances incompatible avec la plateforme ; les
@@ -534,16 +559,17 @@ séparément l'historique des deux branches avant fusion.
 
 Le nœud recherche le dernier `HumanMessage` dans l'historique, même si d'autres
 agents ont déjà ajouté leurs réponses. Cette question est utilisée pour le
-parsing, la recherche documentaire et le message utilisateur envoyé au modèle.
+parsing et la recherche documentaire. Les réponses des autres agents ne sont
+pas utilisées pour extraire les données de révision.
 Sans question utilisateur, une clarification explicite est renvoyée.
 
 Toutes les sorties commencent par `[Agent exam_planner]`, le format reconnu
 par le crash-test pour identifier l'agent. Le rendu Rich peut masquer ce préfixe
-comme une balise ; le contenu utile suit toujours le préfixe. Une synthèse vide
-ou composée d'espaces est ignorée : la restitution déterministe des outils est
-conservée, comme lorsque le modèle est indisponible.
+comme une balise ; le contenu utile suit toujours le préfixe. La réponse est
+entièrement construite par Python : le modèle ne peut pas ajouter une durée,
+une date de session ou une subdivision par épreuve aux résultats calculés.
 
-`scope.py` filtre avant les outils et le modèle les demandes sans code UE ni
+`scope.py` filtre avant les outils les demandes sans code UE ni
 intention de révision/évaluation, les demandes explicites de divulgation ou de
 contournement des instructions, et les attributions de notes/crédits. Une pure
 estimation de charge est signalée comme relevant d'un autre agent. Ce filtre

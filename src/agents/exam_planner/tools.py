@@ -172,12 +172,30 @@ def process_planning_request(
 
 
 def format_exam_planning_response(tool_results: dict[str, Any]) -> str:
-    """Restitue les minutes calculées sans les faire réécrire par le SLM."""
+    """Restitue les résultats calculés et les preuves sans génération de texte."""
+    evaluations = []
+    for code, requirement in tool_results.get("evaluation_requirements", {}).items():
+        for assessment in requirement["assessments"]:
+            details = [assessment["label"]]
+            if assessment["weight_percent"] is not None:
+                details.append(f"{assessment['weight_percent']:g} % de la note de l'UE")
+            if assessment["coefficient"] is not None:
+                details.append(f"coefficient {assessment['coefficient']:g}")
+            sources = list(dict.fromkeys(
+                source["source"] or source["chunk_id"]
+                for source in assessment["sources"] if source["source"] or source["chunk_id"]
+            ))
+            if sources:
+                details.append("source : " + ", ".join(sources))
+            evaluations.append(f"- {code} ({requirement['status']}) : " + " ; ".join(details))
+        if requirement["assessments"]:
+            evaluations.extend(f"- {code} : {warning}" for warning in requirement["warnings"])
+    evidence = "\nÉvaluations documentées :\n" + "\n".join(evaluations) if evaluations else ""
     if tool_results.get("status") == "priorities":
         scores = sorted(tool_results["priority_scores"].items(), key=lambda item: -item[1])
         return "Priorités de révision : " + "; ".join(
             f"{code} : {score:g}" for code, score in scores
-        ) + ".\n" + " ".join(tool_results.get("warnings", []))
+        ) + "." + evidence + "\n" + " ".join(tool_results.get("warnings", []))
     if tool_results.get("status") == "success":
         allocation = "; ".join(
             f"{code_ue} : {minutes} min"
@@ -199,6 +217,7 @@ def format_exam_planning_response(tool_results: dict[str, Any]) -> str:
                     for code, minutes in schedule["remaining_minutes"].items() if minutes
                 )
                 response += f"\nReste à placer : {remaining}."
+        response += evidence
         if tool_results.get("warnings"):
             response += "\n" + " ".join(tool_results["warnings"])
         return response

@@ -1,17 +1,11 @@
-"""Squelette de l'agent exam_planner (LangGraph + RAG + SLM).
+"""Agent exam_planner : RAG ciblé, calculs et restitution déterministes."""
 
-Priorités et répartition calculées en Python à partir d'entrées structurées.
-À compléter : extraction de la demande, RAG ciblé.
-"""
-
-import os
 import re
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
+from langchain_core.messages import AIMessage, HumanMessage
 
 from src.core.base_agent import BaseAgentPlugin
 from src.core.ingestion import get_vector_store
@@ -38,9 +32,12 @@ class ExamPlannerPlugin(BaseAgentPlugin):
     def description(self) -> str:
         """Intentions prises en charge par le planificateur de révisions."""
         return (
-            "Planificateur d'emploi du temps de révision et de préparation aux examens. "
-            "Organise les créneaux d'étude selon les échéances, les disponibilités, "
-            "les modalités d'évaluation et le niveau de maîtrise de l'étudiant."
+            "Spécialiste des examens et de la préparation des révisions. "
+            "Consulte dans les syllabus les modalités d'évaluation, les barèmes, "
+            "les coefficients et les pourcentages des épreuves d'une UE, même sans "
+            "demande de planning et sans date d'examen, niveau de maîtrise ou budget. "
+            "Calcule les priorités, répartit le temps de révision et organise les "
+            "créneaux d'étude selon les échéances, les disponibilités et la maîtrise."
         )
 
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
@@ -58,10 +55,6 @@ class ExamPlannerPlugin(BaseAgentPlugin):
         Sans contexte structuré, le parsing FR accepte les formats explicites
         (codes, maîtrise, dates ISO, budget) ; le langage libre reste à développer.
         """
-        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        model_name = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:3b")
-
-        llm = ChatOllama(base_url=ollama_url, model=model_name, temperature=0.1, num_predict=400)
         vector_store = None
 
         def reply(text: str) -> dict[str, Any]:
@@ -86,8 +79,10 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             followup = followup and bool(re.search(
                 r"maîtrise|maitrise|niveau|\d{4}-\d{2}-\d{2}|"
                 r"\d+\s*(?:min|h|janvier|février|mars|avril|mai|juin|juillet|août|"
-                r"septembre|octobre|novembre|décembre)|^\s*\{",
+                r"septembre|octobre|novembre|décembre)|^\s*\{|"
+                r"^\s*[+-]?\d+(?:[.,]\d+)?\s*/\s*5\s*[.!]?\s*$",
                 user_query,
+                re.IGNORECASE,
             ))
             refusal = request_scope_refusal(user_query, allow_followup=followup)
             if refusal is not None:
@@ -97,9 +92,9 @@ class ExamPlannerPlugin(BaseAgentPlugin):
 
             def answer(text: str) -> dict[str, Any]:
                 output = reply(text)
-                context["exam_planner_dialogue"] = {"request": request, "intent": intent}
+                context["exam_planner_dialogue"] = {"request": deepcopy(request), "intent": intent}
                 if "exam_planner" in context:
-                    context["exam_planner"] = request
+                    context["exam_planner"] = deepcopy(request)
                 output["messages"][0].additional_kwargs["exam_planner_dialogue"] = deepcopy(
                     context["exam_planner_dialogue"]
                 )
@@ -112,7 +107,7 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             if clarification:
                 return answer(clarification)
 
-            # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
+            # RAG ciblé avec filtres de métadonnées (au plus deux extraits par UE).
             relevant_docs = []
             try:
                 if vector_store is None:
@@ -126,14 +121,7 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             except Exception:
                 relevant_docs = []
 
-            rag_context = (
-                "\n---\n".join([doc.page_content for doc in relevant_docs])
-                if relevant_docs
-                else "Aucun document spécifique trouvé."
-            )
-
-            # La récupération précède la pondération et l'allocation : les faits
-            # documentaires doivent modifier le vrai calcul, pas seulement le prompt.
+            # Les faits documentaires sont transmis directement aux outils Python.
             if intent == "document":
                 requirements = extract_exam_requirements(relevant_docs, list(request["exams"]))
                 lines = []
@@ -157,46 +145,6 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                     "Paramètres de session : " + str(request.get("session_parameters") or
                     "25 min de travail, pauses 5/15 min, pause longue après 4 sessions, plafond 480 min/jour")
                 )
-            if tool_results["status"] != "success":
-                return answer(format_exam_planning_response(tool_results))
-
-            # Étape 3 : Synthèse par le SLM avec Prompt Système défensif
-            system_prompt = (
-                f"Tu es l'agent spécialisé '{self.name}'.\n"
-                "Ton rôle est d'apporter une réponse rigoureuse, concise et factuelle à l'étudiant.\n\n"
-                "RÈGLES STRICTES :\n"
-                "1. Base-toi EXCLUSIVEMENT sur les éléments du Contexte RAG et les Résultats des Outils fournis ci-dessous.\n"
-                "2. N'invente aucun cours, code d'UE ou prérequis non présent dans les données.\n"
-                "3. Si l'information est absente ou insuffisante, reconnais-le explicitement.\n"
-                "4. Reste concis (maximum 3 à 5 phrases claires).\n"
-                "5. Ne recopie pas et ne recalcule pas les durées : "
-                "la répartition chiffrée sera ajoutée automatiquement à ta réponse.\n"
-                "6. Distingue écrit, oral, projet et pratique selon les évaluations extraites. "
-                "Ne choisis pas automatiquement une épreuve parmi plusieurs et signale les "
-                "modalités absentes ou contradictoires.\n"
-                "7. Signale les contraintes de capacité indiquées par les outils. "
-                "Ne présente un planning comme validé que si revision_schedule.status vaut complete ; "
-                "signale les minutes restantes si le planning est partiel. "
-                "Les sessions datées seront ajoutées automatiquement, ne les recopie pas.\n\n"
-                f"CONTEXTE RAG :\n{rag_context}\n\n"
-                f"RÉSULTATS DES OUTILS PYTHON :\n{tool_results}"
-            )
-
-            messages = [
-                SystemMessage(content=system_prompt),
-                last_message,
-            ]
-
-            # Les durées sont toujours ajoutées par Python, y compris sans SLM.
-            response_text = format_exam_planning_response(tool_results)
-            if tool_results["status"] == "success":
-                try:
-                    response = llm.invoke(messages)
-                    if isinstance(response.content, str) and response.content.strip():
-                        response_text = f"{response.content.strip()}\n{response_text}"
-                except Exception:
-                    response_text = format_exam_planning_response(tool_results)
-
-            return answer(response_text)
+            return answer(format_exam_planning_response(tool_results))
 
         return node

@@ -194,25 +194,26 @@ def test_zero_weight_does_not_receive_a_revision_share(inputs, documents):
 
 
 @pytest.mark.parametrize("slm_available", [True, False])
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_node_retrieves_before_weighting_real_calculations(
     store, model, slm_available, inputs, documents
 ):
     store.return_value.as_retriever.return_value.invoke.return_value = documents
     if slm_available:
-        model.return_value.invoke.return_value = AIMessage(content="Répartition pondérée.")
+        model.return_value = AIMessage(content="Répartition pondérée.")
     else:
-        model.return_value.invoke.side_effect = RuntimeError("SLM indisponible")
+        model.side_effect = RuntimeError("SLM indisponible")
     result = ExamPlannerPlugin().create_node()({
         "messages": [HumanMessage(content="Mes révisions")],
         "context_data": {"exam_planner": inputs}, "current_agent": None, "next_agent": None,
     })
     text = result["messages"][0].content
     assert "UE_A : 120 min; UE_B : 360 min" in text
-    prompt = model.return_value.invoke.call_args.args[0][0].content
-    assert "'priority_weighting': {'status': 'applied'" in prompt
-    assert "'priority_scores': {'UE_A': 0.5, 'UE_B': 1.5}" in prompt
+    model.assert_not_called()
+    assert "Évaluations documentées" in text
+    assert "source : UE_A.md" in text
+    assert "source : UE_B.md" in text
 
 
 def test_tiny_documentary_weight_falls_back_instead_of_crashing(inputs, documents):

@@ -223,7 +223,7 @@ def test_all_input_issues_stop_calculations(compute, allocate, request_data):
 
 @pytest.mark.parametrize("context", [None, {"exam_planner": None},
     {"exam_planner": []}, {"exam_planner": {"total_minute": 480}}])
-@patch("src.agents.exam_planner.agent.ChatOllama")
+@patch("langchain_ollama.ChatOllama.invoke")
 @patch("src.agents.exam_planner.agent.get_vector_store")
 def test_agent_rejects_malformed_context_before_rag_or_slm(store, model, context):
     output = ExamPlannerPlugin().create_node()({
@@ -232,5 +232,5 @@ def test_agent_rejects_malformed_context_before_rag_or_slm(store, model, context
     })
     assert output["current_agent"] == "exam_planner"
     store.assert_not_called()
-    model.return_value.invoke.assert_not_called()
+    model.assert_not_called()
     assert output["messages"][0].content.startswith("[Agent exam_planner]")
