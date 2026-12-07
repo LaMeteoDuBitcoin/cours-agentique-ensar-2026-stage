@@ -15,7 +15,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
 from src.core.base_agent import BaseAgentPlugin
@@ -51,9 +51,10 @@ class CustomAgentPlugin(BaseAgentPlugin):
     @property
     def description(self) -> str:
         return (
-            "Générateur d'évaluations formatives et de QCM d'entraînement. "
-            "Génère des quiz à choix multiples fondés sur les compétences visées "
-            "et les acquis d'apprentissage d'une UE précise, et évalue les réponses."
+            "Générateur de QCM, quiz et questions d'entraînement. À choisir dès que "
+            "l'étudiant demande de GÉNÉRER, créer ou poser des questions, un quiz, un QCM "
+            "ou un test de révision sur une UE (ex : 'Génère 3 questions sur SD_106', "
+            "'Interroge-moi sur QSE_212'). Les questions portent sur les notions du cours."
         )
 
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
@@ -76,7 +77,12 @@ class CustomAgentPlugin(BaseAgentPlugin):
                 vector_store = get_vector_store(reindex_if_empty=False)
 
             # Extraction du dernier message reçu
-            last_message = state["messages"][-1]
+            # Dernière demande de l'ÉTUDIANT : dans le graphe multi-agents, le dernier
+            # message peut être la réponse d'un autre agent (ex : syllabus_explorer)
+            last_message = next(
+                (m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)),
+                state["messages"][-1],
+            )
             user_query = str(last_message.content)
 
             # Étape 1 : RAG ciblé sur le CONTENU du cours
@@ -144,7 +150,7 @@ class CustomAgentPlugin(BaseAgentPlugin):
 
             messages = [
                 SystemMessage(content=system_prompt),
-                last_message,
+                HumanMessage(content=user_query),
             ]
 
             try:
