@@ -54,7 +54,7 @@ class ValidationResult(TypedDict):
 
 
 def validate_planning_request(
-    request: object, *, require_availability: bool = False
+    request: object, *, require_availability: bool = False, intent: str = "allocation"
 ) -> ValidationResult:
     """Retourne toutes les erreurs détectables ou une copie normalisée du contrat.
 
@@ -63,6 +63,8 @@ def validate_planning_request(
     Les objets date de référence sont acceptés pour compatibilité Python et
     convertis en YYYY-MM-DD. Aucune autre conversion implicite n'est effectuée.
     """
+    if intent == "calendar":
+        require_availability = True
     errors: list[ValidationIssue] = []
 
     def issue(field: str, code: Literal["missing", "invalid", "conflict", "unknown"],
@@ -118,13 +120,16 @@ def validate_planning_request(
 
         budget = request.get("total_minutes")
         # En présence de créneaux, le budget peut être calculé à l'étape capacité.
-        if (budget is not None or request.get("availability") is None) and integer(
+        needs_budget = intent not in {"priorities", "calendar"} and request.get("availability") is None
+        if (budget is not None or needs_budget) and integer(
             budget, "total_minutes", 1
         ):
             data["total_minutes"] = cast(int, budget)
 
         exams = request.get("exams")
         scores = request.get("priority_scores")
+        if intent == "calendar" and exams is None:
+            issue("exams", "missing", "Fournissez les échéances et la maîtrise par UE pour le calendrier.")
         if exams is None and scores is None:
             issue("exams", "missing", "Fournissez les examens ou les scores de priorité.")
         if exams is not None and scores is not None:

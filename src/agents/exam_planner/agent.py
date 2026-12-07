@@ -5,7 +5,9 @@ Priorités et répartition calculées en Python à partir d'entrées structurée
 """
 
 import os
+import re
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -15,13 +17,12 @@ from src.core.base_agent import BaseAgentPlugin
 from src.core.ingestion import get_vector_store
 from src.core.state import AgentState
 
-from .contracts import validate_planning_request
+from .dialogue import clarify, collect
+from .evaluations import extract_exam_requirements
 from .scope import request_scope_refusal
 from .tools import (
     format_exam_planning_response,
-    process_exam_planning,
     process_planning_request,
-    structure_student_request,
 )
 
 
@@ -45,6 +46,9 @@ class ExamPlannerPlugin(BaseAgentPlugin):
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
         """Retourne le nœud de l'agent.
 
+        Collecte progressive dans context_data["exam_planner_dialogue"], copiée
+        dans les métadonnées des réponses pour résister au nettoyage du contexte.
+        Contrats distincts : documentation, priorités, répartition, calendrier.
         Entrées structurées dans context_data["exam_planner"] :
         total_minutes (entier) et exams (UE -> exam_date et mastery_level),
         ou priority_scores (UE -> score) pour des priorités déjà calculées.
@@ -74,37 +78,51 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             if last_message is None:
                 return reply("Aucune question de l'étudiant trouvée. Précisez votre demande de révision.")
             user_query = str(last_message.content)
-            refusal = request_scope_refusal(user_query)
+            context = dict(state.get("context_data") or {})
+            followup = bool(context.get("exam_planner_dialogue")) or any(
+                isinstance(m, AIMessage) and str(m.content).startswith("[Agent exam_planner]")
+                for m in state["messages"]
+            )
+            followup = followup and bool(re.search(
+                r"maîtrise|maitrise|niveau|\d{4}-\d{2}-\d{2}|"
+                r"\d+\s*(?:min|h|janvier|février|mars|avril|mai|juin|juillet|août|"
+                r"septembre|octobre|novembre|décembre)|^\s*\{",
+                user_query,
+            ))
+            refusal = request_scope_refusal(user_query, allow_followup=followup)
             if refusal is not None:
                 return reply(refusal)
 
-            # Le contrat est vérifié avant tout accès au RAG ou au modèle.
-            context_data = state.get("context_data", {})
-            planning_input = (
-                context_data.get("exam_planner", {})
-                if isinstance(context_data, dict) else context_data
-            )
-            extraction = None
-            if isinstance(context_data, dict) and "exam_planner" not in context_data:
-                try:
-                    extraction = structure_student_request(user_query)
-                    planning_input = extraction["request"]
-                except ValueError:
-                    error = process_exam_planning(user_query, [])
-                    return reply(format_exam_planning_response(error))
-            validation = validate_planning_request(planning_input)
-            if validation["data"] is None:
-                tool_results = process_planning_request(planning_input, [])
-                return reply(format_exam_planning_response(tool_results))
+            request, intent, extraction_error = collect(state, user_query)
+
+            def answer(text: str) -> dict[str, Any]:
+                output = reply(text)
+                context["exam_planner_dialogue"] = {"request": request, "intent": intent}
+                if "exam_planner" in context:
+                    context["exam_planner"] = request
+                output["messages"][0].additional_kwargs["exam_planner_dialogue"] = deepcopy(
+                    context["exam_planner_dialogue"]
+                )
+                output["context_data"] = context
+                return output
+
+            if extraction_error:
+                return answer("Données à corriger : " + extraction_error)
+            clarification = clarify(request, intent)
+            if clarification:
+                return answer(clarification)
 
             # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
-            # TODO: Ajuster vos filtres ChromaDB (ex: {"code_ue": "..."}, {"semestre": "S8"})
             relevant_docs = []
             try:
                 if vector_store is None:
                     vector_store = get_vector_store(reindex_if_empty=False)
-                retriever = vector_store.as_retriever(search_kwargs={"k": 2})
-                relevant_docs = retriever.invoke(user_query)
+                codes = list(request.get("exams") or request.get("priority_scores") or {})
+                for code in codes:
+                    retriever = vector_store.as_retriever(search_kwargs={
+                        "k": 2, "filter": {"code_ue": code},
+                    })
+                    relevant_docs.extend(retriever.invoke(f"{code} modalités évaluation barème"))
             except Exception:
                 relevant_docs = []
 
@@ -116,12 +134,31 @@ class ExamPlannerPlugin(BaseAgentPlugin):
 
             # La récupération précède la pondération et l'allocation : les faits
             # documentaires doivent modifier le vrai calcul, pas seulement le prompt.
-            tool_results = process_planning_request(validation["data"], relevant_docs)
-            if extraction is not None:
-                tool_results["request_extraction"] = extraction
-                tool_results.setdefault("warnings", []).extend(extraction["warnings"])
+            if intent == "document":
+                requirements = extract_exam_requirements(relevant_docs, list(request["exams"]))
+                lines = []
+                for code, requirement in requirements.items():
+                    lines.append(f"{code} — modalités et barème ({requirement['status']}) :")
+                    for assessment in requirement["assessments"]:
+                        lines.append(assessment["label"] + " ; " + "; ".join(
+                            source["excerpt"] for source in assessment["sources"]
+                        ))
+                    lines.extend(requirement["warnings"])
+                if not relevant_docs:
+                    lines.append("Aucun document spécifique trouvé ; documentation absente ou inaccessible.")
+                return answer("\n".join(lines))
+            tool_results = process_planning_request(request, relevant_docs, intent=intent)
+            if not relevant_docs:
+                tool_results.setdefault("warnings", []).append(
+                    "Documentation absente ou inaccessible ; aucun barème documentaire appliqué."
+                )
+            if intent == "calendar":
+                tool_results.setdefault("warnings", []).append(
+                    "Paramètres de session : " + str(request.get("session_parameters") or
+                    "25 min de travail, pauses 5/15 min, pause longue après 4 sessions, plafond 480 min/jour")
+                )
             if tool_results["status"] != "success":
-                return reply(format_exam_planning_response(tool_results))
+                return answer(format_exam_planning_response(tool_results))
 
             # Étape 3 : Synthèse par le SLM avec Prompt Système défensif
             system_prompt = (
@@ -160,6 +197,6 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 except Exception:
                     response_text = format_exam_planning_response(tool_results)
 
-            return reply(response_text)
+            return answer(response_text)
 
         return node

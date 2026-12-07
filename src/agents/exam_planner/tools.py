@@ -67,14 +67,16 @@ def process_exam_planning(
     return result
 
 
-def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict[str, Any]:
+def process_planning_request(
+    request: object, retrieved_docs: list[Any], *, intent: str = "allocation"
+) -> dict[str, Any]:
     """Valide le contrat complet avant tout calcul de priorités ou de minutes.
 
     Les disponibilités fournies limitent le budget, pauses et plafond journalier
     compris. Les poids sont appliqués si toutes les épreuves ont une part fiable.
     Les disponibilités déclenchent le placement et la validation des sessions.
     """
-    validation = validate_planning_request(request)
+    validation = validate_planning_request(request, intent=intent)
     data = validation["data"]
     if data is None:
         return {
@@ -86,8 +88,9 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
             ),
         }
 
-    budget = compute_availability_budget(data) if "availability" in data else None
-    usable_minutes = budget["usable_minutes"] if budget else data["total_minutes"]
+    budget = (compute_availability_budget(data)
+              if "availability" in data and intent != "priorities" else None)
+    usable_minutes = budget["usable_minutes"] if budget else data.get("total_minutes")
     if usable_minutes == 0:
         return {
             "status": "insufficient_availability",
@@ -123,6 +126,12 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
             priority_scores = compute_priority_scores(exam_data, reference_date)
     else:
         priority_scores = data["priority_scores"]
+    if intent == "priorities":
+        return {
+            "status": "priorities", "priority_scores": priority_scores,
+            "evaluation_requirements": requirements,
+            "warnings": weighting["warnings"] if weighting else [],
+        }
     if not any(score > 0 for score in priority_scores.values()):
         return {
             "status": "no_revision_priority", "documents_analyzed": len(retrieved_docs),
@@ -131,6 +140,7 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
             "evaluation_requirements": requirements,
             "summary": "Les épreuves sélectionnées ont toutes un poids nul : aucune répartition calculée.",
         }
+    assert usable_minutes is not None
     allocated_minutes = allocate_revision_time(priority_scores, usable_minutes)
     deadline_check = check_deadline_capacity(allocated_minutes, data, budget) if budget else None
     warnings = (
@@ -163,6 +173,11 @@ def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict
 
 def format_exam_planning_response(tool_results: dict[str, Any]) -> str:
     """Restitue les minutes calculées sans les faire réécrire par le SLM."""
+    if tool_results.get("status") == "priorities":
+        scores = sorted(tool_results["priority_scores"].items(), key=lambda item: -item[1])
+        return "Priorités de révision : " + "; ".join(
+            f"{code} : {score:g}" for code, score in scores
+        ) + ".\n" + " ".join(tool_results.get("warnings", []))
     if tool_results.get("status") == "success":
         allocation = "; ".join(
             f"{code_ue} : {minutes} min"

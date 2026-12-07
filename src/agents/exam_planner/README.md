@@ -5,7 +5,54 @@ informations d'évaluation et capacité → pondération des priorités → rép
 en minutes et contrôles par échéance → placement et validation des sessions
 (si disponibilités fournies) → réponse de l'agent.
 Une extraction FR limitée aux formats explicites est disponible ; la compréhension
-libre, les dates relatives et le dialogue de clarification restent à développer.
+libre et les dates relatives restent limitées aux formats ci-dessous. Le dialogue de
+clarification conserve les données entre les tours.
+
+## Intentions et dialogue
+
+Le nœud choisit le contrat avant la recherche documentaire et les calculs :
+
+| Besoin | Données exigées |
+| --- | --- |
+| Modalités, barème, coefficients | UE identifiable ; aucune date, maîtrise ou durée exigée |
+| Priorités | UE, dates d'examen et maîtrise, ou scores déjà fournis ; aucun budget exigé |
+| Répartition | Priorités calculables ou scores fournis, et budget total (ou disponibilités) |
+| Calendrier | UE, échéances, maîtrise et créneaux datés ; budget calculé depuis les créneaux, plafond facultatif |
+
+Le contrat historique des appels directs au moteur reste strict par défaut.
+`process_planning_request(..., intent="priorities")` calcule les scores sans allouer
+une durée ; `intent="calendar"` exige les disponibilités et les données d'examen.
+Les champs présents sont validés : formats, bornes, chevauchements et contradictions.
+Les paramètres de session omis prennent les valeurs explicites 25 min de travail,
+pauses 5/15 min, pause longue après 4 sessions, plafond de 480 min par jour.
+
+Exemple de collecte : « Répartis 120 min pour SD_321 », puis « le 15 décembre 2099,
+maîtrise 2 ». Une réponse sans code complète une UE unique ; avec plusieurs UE,
+il faut nommer celle que l'on précise. Les corrections entre tours remplacent les
+valeurs précédentes ; deux valeurs contradictoires dans un même message sont
+signalées. « Nouvelle demande » remet la collecte à zéro.
+
+Les dates acceptées sont ISO ou françaises avec année explicite. Sans année,
+l'agent demande la date complète, sans choisir d'année. Un créneau peut être écrit
+`2099-12-10T09:00 à 10:00` ; plusieurs créneaux sont acceptés. Les structures complexes
+(scores, paramètres, listes de créneaux) peuvent être fournies dans le contexte ou
+via un message JSON utilisant les noms du contrat. Aucune disponibilité, maîtrise
+ou date n'est produite par le modèle.
+
+La collecte se trouve dans `context_data["exam_planner_dialogue"]`, sans écraser
+les clés d'orchestration ou celles d'autres agents. Le superviseur conserve ces
+clés en fin de cycle normal, mais les efface lors d'un refus global. Un instantané
+est donc également enregistré dans `AIMessage.additional_kwargs` et repris depuis
+l'historique si le contexte a disparu. Aucune mémoire n'est partagée entre utilisateurs.
+Si contexte **et** historique sont supprimés par l'appelant, la collecte est perdue.
+Le routage des réponses courtes reste décidé par le superviseur existant ; le nœud
+ne peut traiter que les tours qui lui sont effectivement transmis.
+
+La recherche récupère au plus deux extraits par UE avec un filtre `code_ue`.
+La consultation restitue les preuves extraites sans génération par le modèle.
+Les absences documentaires, données manquantes, données invalides et capacités
+insuffisantes sont signalées séparément. La synthèse du planning conserve son
+repli déterministe lorsque le modèle est indisponible.
 
 ## Règle de priorité
 

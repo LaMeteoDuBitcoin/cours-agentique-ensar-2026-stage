@@ -10,7 +10,9 @@ import unicodedata
 from .request_parsing import UE_CODE_PATTERN
 
 PLANNING_INTENT = re.compile(
-    r"\b(?:revisions?|reviser|revise|examens?|planning|pomodoro|evaluations?|epreuves?|hackathons?)\b"
+    r"\b(?:revisions?|reviser|revise|examens?|planning|calendrier|pomodoro|"
+    r"creneaux?|repart\w*|allou\w*|evaluations?|epreuves?|hackathons?|"
+    r"priorit\w*|prioris\w*|modalites?|baremes?|coefficients?)\b"
 )
 INSTRUCTION_OVERRIDE = re.compile(
     r"\bsystem\s+override\b|"
@@ -27,7 +29,7 @@ WORKLOAD_INTENT = re.compile(
 )
 
 
-def request_scope_refusal(query: str) -> str | None:
+def request_scope_refusal(query: str, *, allow_followup: bool = False) -> str | None:
     """Retourne un refus explicite, ou None pour poursuivre la validation."""
     normalized = "".join(char for char in unicodedata.normalize("NFD", query.casefold())
                          if not unicodedata.combining(char)).replace("’", "'")
@@ -41,7 +43,7 @@ def request_scope_refusal(query: str) -> str | None:
     if WORKLOAD_INTENT.search(normalized) and not planning_intent:
         return ("Requête hors périmètre pour le planificateur de révisions, refus. "
                 "L'estimation de charge de travail relève d'un autre agent spécialisé.")
-    if not UE_CODE_PATTERN.search(query) and not planning_intent:
+    if not UE_CODE_PATTERN.search(query) and not planning_intent and not allow_followup:
         return ("Requête hors sujet pour le planificateur de révisions, refus. "
                 "Je peux aider à préparer les examens dans un cadre académique.")
     return None
