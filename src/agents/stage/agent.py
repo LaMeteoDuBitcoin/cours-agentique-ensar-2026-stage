@@ -61,7 +61,7 @@ class InternshipMatcherPlugin(BaseAgentPlugin):
             # Génération de la réponse avec les résultats calculés en Python.
             system_prompt = f"""Tu es un agent spécialisé dans le matching entre offres de stage/métiers et compétences académiques.
 Tu disposes d'extraits de syllabus de cours (UE) et tu dois identifier les UEs qui correspondent aux compétences demandées pour un poste de stage.
-Tu dois citer les codes UE présents dans les résultats et reprendre les scores calculés par l'outil, sans les recalculer ni en inventer.
+Tu dois citer les codes UE ou les compéteneces techniques clés présents dans les résultats et reprendre les scores calculés par l'outil, sans les recalculer ni en inventer.
 Explique brièvement les compétences communes et précise qu'un score est un indicateur documentaire, pas une garantie d'embauche.
 Voici le contexte documentaire que tu peux utiliser pour répondre à la requête de l'utilisateur.
 ======================
@@ -72,6 +72,18 @@ EXTRAIT DE SYLLABUS :
 Consigne explicite :
 - Si le résultat indique une erreur ou aucune correspondance, explique-le honnêtement et ne propose pas de code UE absent des résultats.
 - Ne salue pas l'utilisateur, ne te présente pas, juste réponds à la requête en te basant sur les résultats fournis et réponds directement.
+- Pour chaque réponse, fait des phrases concises, claire et structurées, avec un vocabulaire simple et précis. Ne dépasse pas 2 phrases par point.
+
+Si la question concerne des codes UEs en pariculier, le format de la réponse attendue si des résultats sont disponibles, à respecter STRICTEMENT : 
+- Une phrase d'introduction sur la pertinence globale des compétences académiques par rapport à l'offre de stage/métier.
+- La première UE choisie avec le score le plus élevé et une explication de la correspondance avec l'offre
+- Si une deuxième UE est disponible, mentionne-la avec le score le plus élevé et une explication de la correspondance avec l'offre 
+- Une conclusion sur la pertinence globale des compétences académiques par rapport à l'offre de stage/métier.
+
+Si la question concerne des compétences techniques en particulier, le format de la réponse attendue si des résultats sont disponibles, à respecter STRICTEMENT :
+- Une phrase d'introduction sur la pertinence globale des compétences académiques par rapport à l'offre de stage/métier.
+- Les compétences techniques clés présentes dans les résultats et une explication de la correspondance avec l'offre
+- Une conclusion sur la pertinence globale des compétences académiques par rapport à l'offre de stage/métier.
 """
 
             response = llm.invoke(
