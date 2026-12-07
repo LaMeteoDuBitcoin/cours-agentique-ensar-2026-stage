@@ -13,6 +13,7 @@ Format d'une question de QCM attendu partout dans ce module :
     }
 
 Organisation du fichier :
+    0. Sélection du contenu de cours  -> extract_code_ue, select_course_content
     1. Préparation de la génération  -> process_domain_logic
     2. Lecture de la sortie du SLM    -> validate_quiz_structure, parse_quiz_output
     3. Correction du quiz             -> correct_answer_text, score_quiz_submission
@@ -46,6 +47,56 @@ REGEX_NB_QUESTIONS = re.compile(r"(\d+)\s*(questions?|qcm|quiz)", re.IGNORECASE)
 # Bloc JSON dans la réponse du SLM : du premier [ ou { jusqu'au dernier ] ou }
 REGEX_JSON = re.compile(r"\[.*\]|\{.*\}", re.DOTALL)
 
+# Sections du syllabus qui contiennent le CONTENU du cours (notions à interroger).
+# L'en-tête, les prérequis, les modalités d'évaluation et la bibliographie sont
+# écartés : sinon le SLM pose des questions sur les ECTS, les heures ou les %.
+MOTS_SECTIONS_CONTENU = ("description", "compétence", "acquis", "contenu", "programme", "plan")
+MOTS_SECTIONS_EXCLUES = ("en-tête", "prérequis", "évaluation", "bibliographie", "ressource")
+
+# Mots qui trahissent une question sur l'organisation de l'UE et non sur son contenu
+REGEX_QUESTION_ADMIN = re.compile(
+    r"\bECTS\b|crédits? ECTS|volume horaire|heures de (CM|TD|TP|cours)|semestre|filière"
+    r"|responsable de l'UE|modalités? d'évaluation|code (de l')?UE|syllabus",
+    re.IGNORECASE,
+)
+
+
+# --------------------------------------------------------------------------- #
+# 0. Sélection du contenu de cours (avant l'appel au SLM)
+# --------------------------------------------------------------------------- #
+
+def extract_code_ue(query: str) -> str | None:
+    """Renvoie le code d'UE cité dans la requête, normalisé (ex : 'sd-106' -> 'SD_106')."""
+    match = REGEX_CODE_UE.search(query.upper())
+    return f"{match.group(1)}_{match.group(2)}" if match else None
+
+
+def is_course_content_section(section_title: str) -> bool:
+    """True si la section du syllabus décrit le contenu pédagogique du cours."""
+    titre = section_title.lower()
+    if any(mot in titre for mot in MOTS_SECTIONS_EXCLUES):
+        return False
+    return any(mot in titre for mot in MOTS_SECTIONS_CONTENU)
+
+
+def select_course_content(docs: list[Any]) -> list[Any]:
+    """Ne garde que les extraits portant sur le contenu du cours (sans doublons)."""
+    vus = set()
+    selection = []
+    for doc in docs:
+        cle = doc.metadata.get("chunk_id") or doc.page_content
+        if cle in vus:
+            continue
+        if is_course_content_section(str(doc.metadata.get("section_title", ""))):
+            vus.add(cle)
+            selection.append(doc)
+    return selection
+
+
+def is_about_course_content(quiz: dict[str, Any]) -> bool:
+    """False si la question porte sur l'organisation de l'UE (ECTS, heures, évaluation...)."""
+    return not REGEX_QUESTION_ADMIN.search(quiz["question"])
+
 
 # --------------------------------------------------------------------------- #
 # 1. Préparation de la génération (avant l'appel au SLM)
@@ -67,8 +118,7 @@ def process_domain_logic(query: str, retrieved_docs: list[Any]) -> dict[str, Any
         - summary : résumé lisible
     """
     # Code d'UE éventuellement cité par l'étudiant
-    ue_match = REGEX_CODE_UE.search(query.upper())
-    code_ue = f"{ue_match.group(1)}_{ue_match.group(2)}" if ue_match else None
+    code_ue = extract_code_ue(query)
 
     # Nombre de questions demandé, ramené dans les bornes autorisées
     nb_match = REGEX_NB_QUESTIONS.search(query)
@@ -161,8 +211,8 @@ def parse_quiz_output(llm_text: str) -> list[dict[str, Any]]:
     # 3. Toujours travailler sur une liste (le SLM peut renvoyer une seule question)
     questions = data if isinstance(data, list) else [data]
 
-    # 4. Ne garder que les questions conformes au schéma
-    return [q for q in questions if validate_quiz_structure(q)]
+    # 4. Ne garder que les questions conformes au schéma et portant sur le contenu du cours
+    return [q for q in questions if validate_quiz_structure(q) and is_about_course_content(q)]
 
 
 # --------------------------------------------------------------------------- #

@@ -23,11 +23,19 @@ from src.core.ingestion import get_vector_store
 from src.core.state import AgentState
 
 from .tools import (
+    NB_QUESTIONS_MAX,
+    extract_code_ue,
     format_domain_response,
     format_quiz_for_student,
     parse_quiz_output,
     process_domain_logic,
+    select_course_content,
 )
+
+# Nombre max d'extraits envoyés au SLM 3B (au-delà, il perd le fil)
+MAX_EXTRAITS = 3
+# Budget de tokens par question JSON (énoncé + 4 options) : 400 au total tronquait le JSON
+TOKENS_PAR_QUESTION = 160
 
 
 class CustomAgentPlugin(BaseAgentPlugin):
@@ -53,7 +61,13 @@ class CustomAgentPlugin(BaseAgentPlugin):
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
         model_name = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:3b")
 
-        llm = ChatOllama(base_url=ollama_url, model=model_name, temperature=0.1, num_predict=400)
+        # num_predict dimensionné pour le quiz le plus long (sinon JSON tronqué -> quiz rejeté)
+        llm = ChatOllama(
+            base_url=ollama_url,
+            model=model_name,
+            temperature=0.3,
+            num_predict=TOKENS_PAR_QUESTION * NB_QUESTIONS_MAX + 100,
+        )
         vector_store = None
 
         def node(state: AgentState) -> dict[str, Any]:
@@ -65,19 +79,28 @@ class CustomAgentPlugin(BaseAgentPlugin):
             last_message = state["messages"][-1]
             user_query = str(last_message.content)
 
-            # Étape 1 : RAG ciblé avec filtres de métadonnées (k <= 2 pour SLM 3B)
-            # TODO: Ajuster vos filtres ChromaDB (ex: {"code_ue": "..."}, {"semestre": "S8"})
-            relevant_docs = []
+            # Étape 1 : RAG ciblé sur le CONTENU du cours
+            # - UE citée : filtre de métadonnées sur code_ue (toutes ses sections)
+            # - sinon : recherche sémantique élargie
+            # Puis on ne garde que les sections pédagogiques (description, compétences),
+            # jamais l'en-tête (ECTS, heures) ni les modalités d'évaluation.
+            code_ue = extract_code_ue(user_query)
             try:
-                retriever = vector_store.as_retriever(search_kwargs={"k": 2})
-                relevant_docs = retriever.invoke(user_query)
-                context_text = "\n\n".join(
-                                    f"[Extrait {doc.metadata.get('code_ue', 'UE')} - {doc.metadata.get('section_title', '')}]\n{doc.page_content}"
-                                    for doc in relevant_docs
-                                )
-            except Exception as e :
-                context_text = f"Information non disponible (Erreur RAG: {e})"
+                if code_ue:
+                    candidates = vector_store.similarity_search(
+                        "notions, concepts et méthodes enseignés", k=8, filter={"code_ue": code_ue}
+                    )
+                else:
+                    candidates = vector_store.similarity_search(user_query, k=6)
+                relevant_docs = select_course_content(candidates)[:MAX_EXTRAITS]
+            except Exception:
                 relevant_docs = []
+
+            context_text = "\n\n".join(
+                f"[{doc.metadata.get('code_ue', 'UE')} - {doc.metadata.get('section_title', '')}]\n"
+                f"{doc.page_content}"
+                for doc in relevant_docs
+            )
 
             # Étape 2 : Exécution des outils Python déterministes (Règle d'or SLM)
             tool_results = process_domain_logic(user_query, relevant_docs)
@@ -93,22 +116,29 @@ class CustomAgentPlugin(BaseAgentPlugin):
             # Étape 3 : Génération du QCM par le SLM (sortie JSON imposée)
             nb_questions = tool_results["nb_questions"]
             system_prompt = (
-                f"Tu es l'agent spécialisé '{self.name}', générateur de QCM d'entraînement.\n\n"
-                f"TÂCHE : rédige exactement {nb_questions} question(s) à choix multiples "
-                "portant sur le CONTEXTE DU COURS ci-dessous.\n\n"
-                "RÈGLES STRICTES :\n"
-                                "1. Interroge l'étudiant sur les NOTIONS TECHNIQUES citées dans le contexte "
-                "(concepts, méthodes, outils), en t'appuyant sur tes connaissances de ces notions. "
-                "Ne pose AUCUNE question sur l'organisation de l'UE (code, heures, ECTS, filière, évaluation).\n"
-                "2. Chaque question a exactement 4 options différentes et UNE SEULE bonne réponse.\n"
-                "3. 'correct' est la LETTRE de la bonne option : A = 1re, B = 2e, C = 3e, D = 4e.\n"
-                "4. Varie la position de la bonne réponse d'une question à l'autre.\n"
-                "5. Réponds UNIQUEMENT avec la liste JSON, sans texte avant ni après.\n\n"
-                "FORMAT EXACT ATTENDU :\n"
-                '[{"question": "Énoncé ?", '
-                '"options": ["option 1", "option 2", "option 3", "option 4"], '
-                '"correct": "B"}]\n\n'
-                f"CONTEXTE DU COURS :\n{context_text}"
+                f"Tu es l'agent '{self.name}', un enseignant qui rédige des QCM de révision.\n\n"
+                f"CONTENU DU COURS :\n{context_text}\n\n"
+                f"TÂCHE : rédige exactement {nb_questions} question(s) à choix multiples qui "
+                "vérifient que l'étudiant a COMPRIS les notions techniques de ce cours.\n\n"
+                "MÉTHODE :\n"
+                "- Repère dans le contenu les notions techniques (concepts, méthodes, outils, "
+                "modèles, normes) puis consacre chaque question à une notion différente.\n"
+                "- Demande une définition, le rôle d'un outil, une différence entre deux notions "
+                "ou l'application à un cas concret. Utilise tes connaissances de ces notions.\n"
+                "- Les 3 mauvaises options sont plausibles et du même domaine, mais fausses.\n\n"
+                "INTERDIT : toute question sur l'organisation du cours (code, ECTS, heures, "
+                "semestre, filière, responsable, prérequis, modalités d'évaluation, bibliographie).\n\n"
+                "FORMAT :\n"
+                "- Exactement 4 options différentes, UNE SEULE bonne réponse.\n"
+                "- 'correct' = LETTRE de la bonne option (A = 1re, B = 2e, C = 3e, D = 4e) ; "
+                "varie sa position.\n"
+                "- Réponds UNIQUEMENT avec la liste JSON, sans texte avant ni après.\n\n"
+                "EXEMPLE (pour un cours qui citerait les « arbres de défaillance ») :\n"
+                '[{"question": "Dans un arbre de défaillance, que représente l\'événement '
+                'placé au sommet ?", '
+                '"options": ["Une cause élémentaire", "L\'événement redouté étudié", '
+                '"Une barrière de sécurité", "Une porte logique ET"], '
+                '"correct": "B"}]'
             )
 
 
