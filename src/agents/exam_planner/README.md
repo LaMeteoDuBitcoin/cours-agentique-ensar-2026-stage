@@ -4,7 +4,8 @@ Le flux actuellement disponible est : données structurées → validation →
 informations d'évaluation et capacité → pondération des priorités → répartition
 en minutes et contrôles par échéance → placement et validation des sessions
 (si disponibilités fournies) → réponse de l'agent.
-L'extraction de ces données depuis une question en français reste à développer.
+Une extraction FR limitée aux formats explicites est disponible ; la compréhension
+libre, les dates relatives et le dialogue de clarification restent à développer.
 
 ## Règle de priorité
 
@@ -364,39 +365,27 @@ le placement et la validation des sessions sont désormais effectués ensuite.
 
 ## Sessions datées et validation indépendante
 
-`generate_revision_schedule(request, allocated_minutes, priority_scores=...)` et
+`generate_revision_schedule(request, allocated_minutes)` et
 `validate_revision_schedule(request, allocated_minutes, sessions)` sont exposés
 par `tools.py` et implémentés dans `scheduling.py`. Ils sont purs : aucun appel
 au modèle, au RAG ou au réseau. Les disponibilités sont obligatoires pour ces
 outils. Les allocations doivent contenir exactement les UE de la demande, avec
 des minutes entières positives ou nulles, sans dépasser le plafond éventuel.
 
-Deux organisations sont calculées indépendamment sur les mêmes allocations :
-
-1. `priority` : scores décroissants, puis échéance et code UE pour départager.
-2. `priority_fit` : à chaque placement, recherche d'une UE dont **tout le temps
-   restant** tient dans la fin du créneau, pauses internes et plafond quotidien
-   compris. Parmi celles qui tiennent, la plus petite durée inutilisée gagne ;
-   la priorité départage les égalités. Si aucune ne tient entièrement, retour à
-   l'ordre de priorité pour placer un bloc partiel.
-
-Le flux transmet les scores effectivement utilisés pour l'allocation, y compris
-les poids documentaires. En appel direct sans `priority_scores`, les scores sont
-calculés depuis les examens sans poids documentaire, ou lus dans la demande en
-mode scores manuels. Les disponibilités sont triées et les créneaux adjacents
-fusionnés. Le travail est découpé selon `work_minutes`.
-Chaque bloc court, y compris au changement d'UE, compte comme une session pour
-la cadence des pauses. Une interruption entre créneaux peut satisfaire une pause.
+Le placement unique suit les échéances croissantes, puis le code UE en cas
+d'égalité. Il fusionne les créneaux adjacents et découpe le travail selon
+`work_minutes`. Chaque bloc court, y compris au changement d'UE, compte comme une
+session pour les pauses. Une interruption entre créneaux peut satisfaire une pause.
 Le plafond quotidien et la cadence sont réinitialisés chaque jour. La journée
-d'examen est entièrement exclue pour l'UE concernée.
+d'examen est entièrement exclue pour l'UE concernée. Le moteur conserve exactement
+les allocations issues des priorités pondérées ; il ne réattribue aucune minute.
 
 Le résultat est disponible dans `revision_schedule` :
 
-- `status` : `complete` si toutes les minutes sont placées et validées, `partial` si le placement est incomplet, `invalid_schedule` si aucun essai ne respecte les contraintes ;
-- `strategy` : organisation retenue (`priority` ou `priority_fit`) ;
-- `alternatives` : bilan des deux essais, minutes restantes par UE, statut de validation et indicateur de sélection ;
+- `status` : `complete`, `partial` ou `invalid_schedule` ;
 - `sessions` : liste de `{code_ue, start, end, minutes}` ;
-- `scheduled_minutes` et `remaining_minutes` par UE : travail placé et reste explicite ;
+- `scheduled_minutes` : total de travail placé ;
+- `remaining_minutes` : travail restant pour chaque UE ;
 - `validation` : statut `valid`, `incomplete` ou `invalid`, erreurs,
   totaux par UE et indicateur `deadlines_checked` ;
 - `warnings` : minutes non placées ou absence de dates d'examen.
@@ -404,19 +393,11 @@ Le résultat est disponible dans `revision_schedule` :
 Le validateur vérifie indépendamment les formats, les durées, l'appartenance aux
 créneaux, les échéances, les chevauchements, les pauses, les plafonds quotidiens
 et les totaux par UE. Il accepte aussi une liste de sessions produite ailleurs.
-En mode scores manuels, les sessions respectent les disponibilités mais les
-échéances ne peuvent pas être vérifiées ; cette limite est explicite.
+En mode scores manuels, les échéances ne peuvent pas être vérifiées et cette
+limite est explicite. Si le générateur produit un résultat invalide, ses sessions
+ne sont pas publiées : toutes les minutes restent à placer.
 
-Chaque essai passe par le validateur indépendant. Seuls les essais `valid` ou
-`incomplete` sont admissibles ; un essai violant les contraintes est écarté.
-L'essai avec **la plus petite somme de minutes restantes** est retenu ; à égalité,
-la priorité pure gagne. Ce critère vise le volume total placé : il ne minimise
-pas spécifiquement le reste des UE les plus prioritaires. Le bilan par UE
-permet de voir ce compromis. Si les deux essais sont invalides, aucune session
-n'est renvoyée et toutes les minutes restent à placer.
-
-Les deux placements restent gloutons, sans recherche exhaustive ni réallocation
-des minutes. Le choix n'est optimal que parmi les deux essais calculés.
+Le placement reste glouton, sans recherche exhaustive ni réallocation des minutes.
 Un planning partiel **ne démontre pas qu'aucun planning complet n'existe**. Les
 changements d'UE peuvent imposer davantage de pauses que le budget générique :
 un contrôle de capacité réussi ne garantit donc pas un placement complet.
@@ -427,6 +408,76 @@ Le statut global `success` conserve son sens : les calculs ont abouti. Vérifier
 créneaux, `revision_schedule` vaut `None` et l'ancien mode reste disponible.
 La restitution Python affiche les sessions et le reste à placer même sans SLM.
 
-Sur Mac Intel, `--no-sync` utilise l'environnement déjà installé et évite une
-résolution de dépendances incompatible avec la plateforme ; il suppose que les
-dépendances de test sont déjà présentes.
+Sur Mac Intel, `uv run --no-sync pytest ...` utilise l'environnement déjà installé
+et évite une résolution de dépendances incompatible avec la plateforme ; les
+dépendances de test doivent être présentes.
+
+
+## Intégration de la branche du binôme
+
+La branche `feature/agent-exam_planner-binome` (commit `5777b97`) partait du commit
+`fd05e82`, avant les contrats, échéances et poids documentaires de notre flux.
+Les changements ont été fusionnés en conservant leur historique et en adaptant
+les helpers utiles au contrat commun.
+
+| Apport du binôme | Intégration retenue |
+|---|---|
+| Extraction des codes, maîtrise et budget en français | `request_parsing.py`, reexports dans `tools.py`, tests des formats d'origine. |
+| Lecture explicite des syllabus locaux | `syllabus.py`, sans lecture automatique de fichiers dans le moteur ni nouvel index. |
+| Extraction des évaluations | Adaptateur `extract_evaluations()` vers `extract_exam_requirements()` : une seule implémentation de référence. |
+| Choix automatique de l'examen de plus fort poids | Non repris : sélection explicite entre plusieurs épreuves, afin de préserver les projets et rattrapages. |
+| Formule ECTS × poids × (6 − maîtrise), sans échéance | Remplacée par le moteur commun échéance × maîtrise × part documentaire. Aucun second calcul de priorité actif. |
+| Échelle de maîtrise 1–5 | Harmonisée avec le contrat commun 0–5, qui inclut les valeurs 1–5. |
+| Allocation et réponse dédiées | Réutilisation du même allocateur exact, du même budget, du même validateur et du même formatage de résultat. |
+
+Les anciens tests spécifiques à la formule ECTS ne décrivent donc plus le contrat
+actuel. Les tests de parsing, les faits documentaires réels et les conditions
+métier sont repris dans `test_request_parsing.py` et dans les tests du moteur.
+
+Le calcul canonique conserve `compute_priority_scores()`. Les anciens noms de
+calcul `compute_priorities()` / `compute_priority_score()` ne constituent pas une
+seconde API : utiliser `process_exam_planning()` ou `process_planning_request()`.
+Les crédits ECTS restent lisibles comme faits du syllabus ; ils ne deviennent pas
+une estimation de charge ni un facteur implicite des priorités.
+
+### Extraction FR limitée
+
+Exemple avec des données explicites :
+
+```python
+result = process_exam_planning(
+    'SD_212 maîtrise 2 le 2026-12-10 épreuve "Épreuve terminale écrite de théorie statistique (2h00)", 10h',
+    retrieved_docs,
+    reference_date="2026-12-07",
+)
+```
+
+Les dates doivent être écrites en `YYYY-MM-DD` après chaque code UE. Les budgets
+reconnus comprennent `10h`, `2h30`, `1,5 heure`, `600 minutes` et `90 min`.
+La maîtrise peut être donnée par `maîtrise 2`, `niveau 2`, `2/5` ou `(2)` après
+le code. Une épreuve peut être désignée entre guillemets après « épreuve ».
+Un code répété peut compléter une information ; deux valeurs différentes pour
+le même champ provoquent une erreur, sans écrasement silencieux.
+
+Un budget ambigu ou imprécis n'est pas arrondi ni sélectionné arbitrairement.
+Les formes telles que `2h et 30 min` ne sont pas additionnées : fournir `2h30`
+ou `150 min`. Un `poids 40%` déclaré est conservé comme indication dans
+`request_extraction` et signalé, mais ne remplace jamais un poids documenté.
+
+`structure_student_request()` produit une proposition d'entrée ; le contrat est
+ensuite appliqué. Les échéances ou maîtrises absentes sont signalées comme
+manquantes. Les UE ne sont pas inventées à partir de résultats RAG génériques.
+Une demande sans dates ne déclenche pas l'ancienne formule ECTS en secours.
+Les disponibilités ne sont pas extraites du français : les fournir par le contrat
+structuré ou les arguments nommés. Le nœud utilise ce parsing lorsqu'aucun
+`context_data["exam_planner"]` n'est fourni ; une entrée structurée reste prioritaire.
+
+### Derniers développements locaux conservés
+
+Le placement simple et sa validation indépendante sont intégrés dans
+`scheduling.py`, avec les sessions datées et les minutes restantes explicites.
+Le placement reste unique : échéance croissante, puis code UE. La comparaison de
+variantes et la sélection entre essais de placement sont exclues de cette fusion.
+Les fichiers locaux initiaux, y compris ce travail exclu, sont conservés dans
+la sauvegarde externe `avant-integration-binome-*.tar.gz`. Le bundle Git conserve
+séparément l'historique des deux branches avant fusion.

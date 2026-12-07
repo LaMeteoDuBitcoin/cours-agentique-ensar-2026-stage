@@ -18,7 +18,9 @@ from src.core.state import AgentState
 from .contracts import validate_planning_request
 from .tools import (
     format_exam_planning_response,
+    process_exam_planning,
     process_planning_request,
+    structure_student_request,
 )
 
 
@@ -48,7 +50,8 @@ class ExamPlannerPlugin(BaseAgentPlugin):
         availability et session_parameters permettent de calculer le budget et les sessions.
         Sans disponibilité, fournir total_minutes ; avec disponibilités, c'est un plafond.
         reference_date (chaîne ISO ou objet date facultatif) fixe le jour de référence.
-        L'extraction de ces entrées depuis le texte reste à développer.
+        Sans contexte structuré, le parsing FR accepte les formats explicites
+        (codes, maîtrise, dates ISO, budget) ; le langage libre reste à développer.
         """
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
         model_name = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:3b")
@@ -68,6 +71,19 @@ class ExamPlannerPlugin(BaseAgentPlugin):
                 context_data.get("exam_planner", {})
                 if isinstance(context_data, dict) else context_data
             )
+            extraction = None
+            if isinstance(context_data, dict) and "exam_planner" not in context_data:
+                try:
+                    extraction = structure_student_request(user_query)
+                    planning_input = extraction["request"]
+                except ValueError:
+                    error = process_exam_planning(user_query, [])
+                    return {
+                        "messages": [AIMessage(content=(
+                            f"[{self.name}] {format_exam_planning_response(error)}"
+                        ))],
+                        "current_agent": self.name,
+                    }
             validation = validate_planning_request(planning_input)
             if validation["data"] is None:
                 tool_results = process_planning_request(planning_input, [])
@@ -98,6 +114,9 @@ class ExamPlannerPlugin(BaseAgentPlugin):
             # La récupération précède la pondération et l'allocation : les faits
             # documentaires doivent modifier le vrai calcul, pas seulement le prompt.
             tool_results = process_planning_request(validation["data"], relevant_docs)
+            if extraction is not None:
+                tool_results["request_extraction"] = extraction
+                tool_results.setdefault("warnings", []).extend(extraction["warnings"])
             if tool_results["status"] != "success":
                 return {
                     "messages": [AIMessage(content=(

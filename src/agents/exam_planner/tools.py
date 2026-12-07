@@ -14,7 +14,14 @@ from .availability import check_deadline_capacity, compute_availability_budget
 from .contracts import validate_planning_request
 from .evaluations import extract_exam_requirements
 from .priorities import compute_priority_scores
+from .request_parsing import (  # noqa: F401
+    format_duration,
+    parse_budget_minutes,
+    parse_student_request,
+    structure_student_request,
+)
 from .scheduling import generate_revision_schedule, validate_revision_schedule  # noqa: F401
+from .syllabus import extract_evaluations, find_syllabus_file, load_ue_info  # noqa: F401
 from .weighting import resolve_evaluation_weights
 
 
@@ -29,15 +36,35 @@ def process_exam_planning(
     availability: list[dict[str, str]] | None = None,
     session_parameters: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Interface compatible pour une répartition à partir d'arguments Python."""
-    return process_planning_request({
-        "priority_scores": priority_scores,
-        "total_minutes": total_minutes,
-        "exams": exams,
-        "reference_date": reference_date,
-        "availability": availability,
-        "session_parameters": session_parameters,
-    }, retrieved_docs)
+    """Interface commune : arguments structurés ou extraction FR limitée du binôme.
+
+    Les données extraites sont validées par le même contrat et passent dans le
+    même moteur ; les échéances absentes ne sont pas remplacées par une valeur fictive.
+    """
+    extraction = None
+    if exams is None and priority_scores is None:
+        try:
+            extraction = structure_student_request(query)
+        except ValueError as exc:
+            return {
+                "status": "invalid_input", "documents_analyzed": len(retrieved_docs),
+                "errors": [{"field": "query", "code": "conflict", "message": str(exc)}],
+                "summary": str(exc),
+            }
+        request = extraction["request"].copy()
+    else:
+        request = {"exams": exams, "priority_scores": priority_scores}
+    for key, value in {
+        "total_minutes": total_minutes, "reference_date": reference_date,
+        "availability": availability, "session_parameters": session_parameters,
+    }.items():
+        if value is not None:
+            request[key] = value
+    result = process_planning_request(request, retrieved_docs)
+    if extraction is not None:
+        result["request_extraction"] = extraction
+        result.setdefault("warnings", []).extend(extraction["warnings"])
+    return result
 
 
 def process_planning_request(request: object, retrieved_docs: list[Any]) -> dict[str, Any]:
