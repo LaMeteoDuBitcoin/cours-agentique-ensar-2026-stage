@@ -70,7 +70,9 @@ class CustomAgentPlugin(BaseAgentPlugin):
     def create_node(self) -> Callable[[AgentState], dict[str, Any]]:
         """Retourne la fonction exécutable (nœud LangGraph) de l'agent."""
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        model_name = os.getenv("OLLAMA_LLM_MODEL", "qwen2.5:3b")
+        # OLLAMA_QUIZ_MODEL permet de donner au quiz un modèle plus gros (ex : qwen2.5:7b),
+        # qui invente moins, sans ralentir le superviseur ni les autres agents.
+        model_name = os.getenv("OLLAMA_QUIZ_MODEL") or os.getenv("OLLAMA_LLM_MODEL") or "qwen2.5:3b"
 
         # num_predict dimensionné pour le quiz le plus long (sinon JSON tronqué -> quiz rejeté)
         llm = ChatOllama(
@@ -160,7 +162,11 @@ class CustomAgentPlugin(BaseAgentPlugin):
                 "une différence entre deux concepts ou l'application à un cas concret. "
                 "Utilise tes connaissances de ces concepts.\n"
                 "- Les 3 mauvaises options sont plausibles et du même domaine, mais fausses.\n\n"
+                "- Options COURTES (une idée, moins de 15 mots), nettement différentes les unes "
+                "des autres. Ne mélange pas les mêmes mots d'une option à l'autre.\n"
+                "- Ne pose que des questions dont tu es SÛR de la réponse.\n\n"
                 "INTERDIT :\n"
+                "- Les questions sur la signification d'un sigle ou d'un acronyme.\n"
                 "- Les questions dont la réponse est un nom d'outil, de logiciel ou de bibliothèque "
                 "(« Quel outil permet… ? »).\n"
                 "- Les questions sur l'organisation du cours (code, ECTS, heures, semestre, "

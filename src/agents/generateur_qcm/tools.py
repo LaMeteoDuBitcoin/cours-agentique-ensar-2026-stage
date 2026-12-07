@@ -67,6 +67,18 @@ REGEX_QUESTION_OUTIL = re.compile(
     re.IGNORECASE,
 )
 
+# Questions sur la signification d'un sigle (ETL, ACID...) : le SLM 3B invente
+# souvent les développés ("Légitimation"), et aucune option n'est alors juste.
+REGEX_QUESTION_SIGLE = re.compile(
+    r"que (signifie|veut dire)|signification|acronyme|sigle|abréviation|"
+    r"(lettres?|étapes?) (du|de l'|d'un|de) (sigle|acronyme)",
+    re.IGNORECASE,
+)
+
+# Au-delà de cette ressemblance (mots communs / mots au total), deux options sont
+# considérées comme la même réponse reformulée ou mélangée.
+SEUIL_OPTIONS_TROP_PROCHES = 0.8
+
 # Un objet JSON "plat" (sans accolades imbriquées) : sert à récupérer les questions
 # une par une quand la liste complète est mal formée ou tronquée.
 REGEX_OBJET_JSON = re.compile(r"\{[^{}]*\}", re.DOTALL)
@@ -244,10 +256,40 @@ def parse_quiz_output(llm_text: str) -> list[dict[str, Any]]:
     questions = [normalize_correct_letter(q) for q in questions]
 
     # 4. Ne garder que les questions conformes et portant sur les notions du cours
-    return [
-        q for q in questions
-        if validate_quiz_structure(q) and is_about_course_content(q) and not is_tool_name_question(q)
-    ]
+    return [q for q in questions if validate_quiz_structure(q) and is_good_question(q)]
+
+
+def is_good_question(quiz: dict[str, Any]) -> bool:
+    """Filtre de qualité appliqué à une question au format déjà validé.
+
+    Rejette les questions sur l'organisation de l'UE, les noms d'outils, les sigles
+    et celles dont les options se ressemblent trop (même réponse mélangée).
+    """
+    return (
+        is_about_course_content(quiz)
+        and not is_tool_name_question(quiz)
+        and not REGEX_QUESTION_SIGLE.search(quiz["question"])
+        and not have_too_similar_options(quiz["options"])
+    )
+
+
+def _mots(texte: str) -> set[str]:
+    """Mots significatifs d'un texte (minuscules, 3 lettres et plus)."""
+    return {m for m in re.findall(r"[a-zà-ÿ0-9]+", texte.lower()) if len(m) >= 3}
+
+
+def have_too_similar_options(options: list[str]) -> bool:
+    """True si deux options utilisent presque les mêmes mots (ex : mêmes mots dans un autre ordre).
+
+    Dans ce cas l'étudiant ne peut pas distinguer les réponses : la question est inutilisable.
+    """
+    ensembles = [_mots(o) for o in options]
+    for i in range(len(ensembles)):
+        for j in range(i + 1, len(ensembles)):
+            a, b = ensembles[i], ensembles[j]
+            if len(a | b) >= 3 and len(a & b) / len(a | b) >= SEUIL_OPTIONS_TROP_PROCHES:
+                return True
+    return False
 
 
 def normalize_correct_letter(quiz: Any) -> Any:
@@ -285,7 +327,7 @@ def correct_answer_text(quiz: dict[str, Any]) -> str:
     sinon ValueError / KeyError.
     """
     index = LETTRES.index(quiz["correct"].strip().upper())
-    return quiz["options"][index]
+    return str(quiz["options"][index])
 
 
 def score_quiz_submission(
@@ -312,7 +354,7 @@ def score_quiz_submission(
         for q, rep in solution_key.items()
     }
 
-    nb_correct = sum(d["correct"] for d in details.values())
+    nb_correct = sum(1 for d in details.values() if d["correct"])
     return {
         "score": nb_correct,
         "total": total,
@@ -390,7 +432,7 @@ def format_correction(quiz: list[dict[str, Any]], user_answers: dict[int, str]) 
 
 def format_domain_response(tool_results: dict[str, Any]) -> str:
     """Génère une réponse de secours à partir des résultats de process_domain_logic."""
-    summary = tool_results.get("summary", "")
+    summary = str(tool_results.get("summary", ""))
 
     # Pas de contenu : le résumé suffit, inutile de parler d'indisponibilité
     if tool_results.get("status") == "no_content":
