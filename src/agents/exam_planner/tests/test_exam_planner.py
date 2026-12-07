@@ -9,7 +9,13 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from ..agent import ExamPlannerPlugin
-from ..tools import format_exam_planning_response, process_exam_planning
+from ..tools import (
+    extract_evaluations,
+    format_exam_planning_response,
+    parse_budget_minutes,
+    parse_student_request,
+    process_exam_planning,
+)
 
 
 @pytest.fixture
@@ -72,3 +78,87 @@ def test_exam_planner_node_execution(mock_get_vector_store, mock_chat_ollama, ag
     assert len(output["messages"]) == 1
     assert output["current_agent"] == agent.name
     assert f"[{agent.name}]" in output["messages"][0].content
+
+
+# --- Branchement du calcul de priorités dans process_exam_planning -------------
+
+
+def test_parse_student_request_formats():
+    parsed = parse_student_request(
+        "Révisions : SD_212 maîtrise 2, SSI_107 : 4/5, TC_101 (3) poids 40%, MGT_211"
+    )
+    assert parsed["SD_212"]["maitrise"] == 2
+    assert parsed["SSI_107"]["maitrise"] == 4
+    assert parsed["TC_101"] == {"maitrise": 3, "poids_epreuve": 0.4}
+    assert parsed["MGT_211"]["maitrise"] is None
+
+
+def test_extract_evaluations_from_syllabus():
+    content = (
+        "# Syllabus : Test\n\n## 4. Modalités d'Évaluation\n"
+        "- Projet : 50%\n- Épreuve terminale écrite (2h00) : 50%\n\n## 5. Biblio\n- Livre : 10%\n"
+    )
+    evals = extract_evaluations(content)
+    assert [e["poids"] for e in evals] == [0.5, 0.5]
+
+
+def test_process_exam_planning_ranks_real_syllabi():
+    # SD_212 : 7 ECTS, épreuve 50 %  -> 7 × 0.5 × (6 − 2) = 14
+    # SSI_107 : 5 ECTS, examen 50 %  -> 5 × 0.5 × (6 − 4) = 5
+    res = process_exam_planning("Planning pour SD_212 maîtrise 2 et SSI_107 maîtrise 4", [])
+    assert res["complete"] is True
+    assert [p["code_ue"] for p in res["priorities"]] == ["SD_212", "SSI_107"]
+    assert res["priorities"][0]["score"] == 14.0
+    assert res["priorities"][1]["score"] == 5.0
+
+
+def test_process_exam_planning_reports_missing_information():
+    res = process_exam_planning("SD_212 et XX_999 maîtrise 3 et SSI_107 maîtrise 9", [])
+    assert res["complete"] is False
+    assert any("Maîtrise déclarée manquante" in m for m in res["errors"]["SD_212"])
+    assert any("introuvable" in m for m in res["errors"]["XX_999"])
+    assert any("hors limites" in m for m in res["errors"]["SSI_107"])
+
+
+def test_process_exam_planning_no_exam_requires_explicit_weight():
+    # SD_106 n'a qu'un TP noté et un mini-projet : aucun examen identifiable
+    res = process_exam_planning("SD_106 maîtrise 2", [])
+    assert "SD_106" in res["errors"]
+    res = process_exam_planning("SD_106 maîtrise 2 poids 50%", [])
+    assert res["priorities"][0]["score"] == 5 * 0.5 * 4
+
+
+# --- Branchement de la répartition du temps (allocation.py) --------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("j'ai 10h", 600),
+        ("il me reste 2h30 avant l'examen", 150),
+        ("1,5 heure", 90),
+        ("3 heures de libre", 180),
+        ("600 minutes", 600),
+        ("90 min", 90),
+        ("SD_212 maîtrise 2", None),
+    ],
+)
+def test_parse_budget_minutes(query, expected):
+    assert parse_budget_minutes(query) == expected
+
+
+def test_process_exam_planning_allocates_budget():
+    # Scores 14 et 5 -> 600 × 14/19 = 442,1 et 600 × 5/19 = 157,9 -> 442 + 158
+    res = process_exam_planning("SD_212 maîtrise 2 et SSI_107 maîtrise 4, j'ai 10h", [])
+    assert res["budget_minutes"] == 600
+    minutes = {a["code_ue"]: a["minutes"] for a in res["allocation"]}
+    assert minutes == {"SD_212": 442, "SSI_107": 158}
+    assert sum(minutes.values()) == 600
+    assert "Répartition de 10h" in res["summary"]
+
+
+def test_process_exam_planning_without_budget_asks_for_it():
+    res = process_exam_planning("SD_212 maîtrise 2 et SSI_107 maîtrise 4", [])
+    assert res["budget_minutes"] is None
+    assert res["allocation"] == []
+    assert "Temps de révision non indiqué" in res["summary"]
